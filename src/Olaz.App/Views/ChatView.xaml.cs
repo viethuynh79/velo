@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
@@ -18,14 +19,47 @@ namespace Olaz.App.Views;
 
 public sealed partial class ChatView : UserControl
 {
+    private sealed record TimelineEntry(
+        string Key,
+        DateOnly? DateDivider,
+        ChatMessage? Message,
+        bool IsGroup,
+        bool IsFirstInGroup,
+        bool IsLastInGroup,
+        bool IsDark);
+
+    private sealed class TimelineElementFactory : IElementFactory
+    {
+        private readonly Stack<Grid> _pool = new();
+        public UIElement GetElement(ElementFactoryGetArgs args) =>
+            _pool.Count > 0 ? _pool.Pop() : new Grid();
+        public void RecycleElement(ElementFactoryRecycleArgs args)
+        {
+            if (args.Element is Grid slot)
+            {
+                slot.Children.Clear();
+                slot.Tag = null;
+                _pool.Push(slot);
+            }
+        }
+    }
+
     private ZaloEngine? _engine;
     private Window? _hostWindow;
     private ChatMessage? _replyingTo;
     private readonly List<MessageMention> _pendingMentions = [];
+    private readonly ObservableCollection<TimelineEntry> _timeline = [];
+    private readonly TimelineElementFactory _timelineFactory = new();
     private string _sharedKind = "images";
     private string? _lastRenderedConvId;
     private int _lastRenderedCount;
     private string _baseSubtitle = "";
+    private bool _fabShown;
+    private string? _animateNewMessageKey;
+
+    private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
+    private static readonly SolidColorBrush WhiteBrush = new(Colors.White);
+    private static readonly SolidColorBrush MediaOverlayBg = new(Color.FromArgb(148, 0, 0, 0));
 
     private static readonly (string Emoji, string Label)[] QuickReactions =
     [
@@ -40,11 +74,14 @@ public sealed partial class ChatView : UserControl
     public ChatView()
     {
         InitializeComponent();
+        MessagesRepeater.ItemTemplate = _timelineFactory;
+        MessagesRepeater.ItemsSource = _timeline;
+
         ActualThemeChanged += (_, _) =>
         {
             RebuildSharedTabs();
             if (!string.IsNullOrEmpty(_engine?.OpenConversationId))
-                RebuildMessages(forceScrollBottom: false);
+                SyncTimeline(forceScrollBottom: false, animateConversationSwitch: false);
         };
     }
 
@@ -65,7 +102,6 @@ public sealed partial class ChatView : UserControl
                     _pendingMentions.Clear();
                     UpdateReplyBanner();
                     RefreshHeader();
-                    RebuildMessages(forceScrollBottom: true);
                     if (InspectorPane.Visibility == Visibility.Visible) _ = LoadSharedMediaAsync();
                     break;
                 case nameof(ZaloEngine.TypingIndicator):
@@ -80,10 +116,24 @@ public sealed partial class ChatView : UserControl
             }
         };
 
-        engine.CurrentMessages.CollectionChanged += (_, _) =>
+        // Single batched notification per update (replaces O(N^2) CollectionChanged storm!)
+        engine.CurrentMessagesChanged += (convId, isSwitch) =>
         {
-            var scrollBottom = _lastRenderedConvId != engine.OpenConversationId || engine.CurrentMessages.Count > _lastRenderedCount;
-            RebuildMessages(scrollBottom);
+            if (string.IsNullOrEmpty(convId))
+            {
+                _timeline.Clear();
+                return;
+            }
+            if (convId != engine.OpenConversationId) return;
+
+            var wasNearBottom = (MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset) < 160;
+            var newArrival = !isSwitch && _lastRenderedConvId == convId && engine.CurrentMessages.Count > _lastRenderedCount;
+            if (newArrival && engine.CurrentMessages.Count > 0)
+                _animateNewMessageKey = "m:" + engine.CurrentMessages[^1].Id;
+            else
+                _animateNewMessageKey = null;
+
+            SyncTimeline(forceScrollBottom: isSwitch || (newArrival && wasNearBottom), animateConversationSwitch: isSwitch);
         };
 
         RebuildSharedTabs();
@@ -166,7 +216,6 @@ public sealed partial class ChatView : UserControl
             HeaderLabelBadge.Visibility = Visibility.Collapsed;
         }
 
-        // Populate quick label categorizer flyout
         HeaderLabelFlyout.Items.Clear();
         var none = new MenuFlyoutItem { Text = "Bỏ phân loại" };
         none.Click += (_, _) => _engine.SetConversationLabel(id, null);
@@ -191,17 +240,19 @@ public sealed partial class ChatView : UserControl
             PinnedBar.Visibility = Visibility.Collapsed;
             return;
         }
+        var wasHidden = PinnedBar.Visibility != Visibility.Visible;
         var top = _engine.CurrentPins.Items[0];
         var countSuffix = _engine.CurrentPins.Items.Count > 1 ? $" · {_engine.CurrentPins.Items.Count} mục" : "";
         PinHeaderText.Text = $"{top.KindLabel} đã ghim{countSuffix}";
         PinTitleText.Text = string.IsNullOrEmpty(top.Sender) ? top.Title : $"{top.Sender}: {top.Title}";
         UnpinTopBtn.Visibility = _engine.CurrentPins.CanPin ? Visibility.Visible : Visibility.Collapsed;
         PinnedBar.Visibility = Visibility.Visible;
+        if (wasHidden) TelegramMotion.FadeSlideIn(PinnedBar, 0f, -6f, 140);
     }
 
-    // ---- Telegram Grouped Message Timeline ----
+    // ---- Virtualized Incremental Telegram Timeline ----
 
-    private void RebuildMessages(bool forceScrollBottom)
+    private void SyncTimeline(bool forceScrollBottom, bool animateConversationSwitch)
     {
         if (_engine is null) return;
         var convId = _engine.OpenConversationId;
@@ -210,13 +261,14 @@ public sealed partial class ChatView : UserControl
         var conv = _engine.Conversations.FirstOrDefault(c => c.Id == convId);
         var isGroup = conv?.IsGroup == true;
         var isDark = ActualTheme == ElementTheme.Dark;
+        var switchingConv = _lastRenderedConvId != convId;
 
         _lastRenderedConvId = convId;
         _lastRenderedCount = _engine.CurrentMessages.Count;
         LoadOlderBtn.Visibility = _engine.CurrentChatHasMore ? Visibility.Visible : Visibility.Collapsed;
 
-        MessagesStack.Children.Clear();
         var msgs = _engine.CurrentMessages;
+        var next = new List<TimelineEntry>(msgs.Count + 8);
         DateOnly? lastDay = null;
 
         for (var i = 0; i < msgs.Count; i++)
@@ -226,18 +278,17 @@ public sealed partial class ChatView : UserControl
             if (lastDay != day)
             {
                 lastDay = day;
-                MessagesStack.Children.Add(BuildDateSeparator(day));
+                next.Add(new TimelineEntry("d:" + day.ToString("yyyyMMdd"), day, null, false, true, true, isDark));
             }
 
             if (msg.IsStandalone)
             {
-                MessagesStack.Children.Add(BuildStandalonePill(msg));
+                next.Add(new TimelineEntry("m:" + msg.Id, null, msg, isGroup, true, true, isDark));
                 continue;
             }
 
-            // Smart Telegram message grouping: same sender within 5 minutes on same day
             var prev = i > 0 ? msgs[i - 1] : null;
-            var next = i + 1 < msgs.Count ? msgs[i + 1] : null;
+            var nextMsg = i + 1 < msgs.Count ? msgs[i + 1] : null;
 
             bool SameGroup(ChatMessage? other)
             {
@@ -248,19 +299,77 @@ public sealed partial class ChatView : UserControl
                 return Math.Abs((msg.Date - other.Date).TotalMinutes) <= 5.0;
             }
 
-            var isFirstInGroup = !SameGroup(prev);
-            var isLastInGroup = !SameGroup(next);
-            MessagesStack.Children.Add(BuildMessageElement(msg, isGroup, isFirstInGroup, isLastInGroup, isDark));
+            next.Add(new TimelineEntry("m:" + msg.Id, null, msg, isGroup, !SameGroup(prev), !SameGroup(nextMsg), isDark));
         }
+
+        if (switchingConv)
+        {
+            // Switching conversations: replace cleanly in one pass (ItemsRepeater only builds ~14 visible items!)
+            _timeline.Clear();
+            foreach (var item in next) _timeline.Add(item);
+        }
+        else
+        {
+            // Same conversation: incremental in-place diff so existing bubbles stay untouched!
+            for (var i = 0; i < next.Count; i++)
+            {
+                var desired = next[i];
+                if (i < _timeline.Count)
+                {
+                    if (_timeline[i] != desired)
+                        _timeline[i] = desired;
+                }
+                else
+                {
+                    _timeline.Add(desired);
+                }
+            }
+            while (_timeline.Count > next.Count)
+                _timeline.RemoveAt(_timeline.Count - 1);
+        }
+
+        if (animateConversationSwitch)
+            TelegramMotion.FadeSlideIn(TimelineHost, offsetX: 12f, offsetY: 0f, durationMs: 155);
 
         if (forceScrollBottom)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
                 MessagesScroller.UpdateLayout();
-                MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: true);
-                ScrollBottomFab.Visibility = Visibility.Collapsed;
+                MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: switchingConv);
+                HideFab();
             });
+        }
+    }
+
+    private void OnMessageElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        if (args.Element is not Grid slot) return;
+        if (args.Index < 0 || args.Index >= _timeline.Count) return;
+
+        var entry = _timeline[args.Index];
+        if (ReferenceEquals(slot.Tag, entry) && slot.Children.Count > 0) return;
+
+        slot.Tag = entry;
+        slot.Children.Clear();
+
+        FrameworkElement built;
+        if (entry.DateDivider is { } day)
+            built = BuildDateSeparator(day);
+        else if (entry.Message is { IsStandalone: true } standalone)
+            built = BuildStandalonePill(standalone);
+        else if (entry.Message is { } msg)
+            built = BuildMessageElement(msg, entry.IsGroup, entry.IsFirstInGroup, entry.IsLastInGroup, entry.IsDark);
+        else
+            return;
+
+        slot.Children.Add(built);
+
+        // Smooth Telegram pop-in animation for newly arriving / sent messages!
+        if (_animateNewMessageKey == entry.Key)
+        {
+            _animateNewMessageKey = null;
+            TelegramMotion.FadeSlideIn(built, offsetX: 0f, offsetY: 12f, durationMs: 165);
         }
     }
 
@@ -318,7 +427,7 @@ public sealed partial class ChatView : UserControl
         var outerRow = new Grid
         {
             Margin = new Thickness(0, topGap, 0, bottomGap),
-            Background = new SolidColorBrush(Colors.Transparent) // catches hover cleanly
+            Background = TransparentBrush
         };
 
         var alignStack = new StackPanel
@@ -329,7 +438,6 @@ public sealed partial class ChatView : UserControl
             VerticalAlignment = VerticalAlignment.Bottom
         };
 
-        // Peer 32px circular avatar in group chats (aligned to bottom message of consecutive group)
         if (!isMine && isGroup)
         {
             if (isLastInGroup)
@@ -349,12 +457,7 @@ public sealed partial class ChatView : UserControl
             }
         }
 
-        // Bubble + Reactions vertical column
-        var bubbleColumn = new StackPanel
-        {
-            MaxWidth = 520,
-            Spacing = 3
-        };
+        var bubbleColumn = new StackPanel { MaxWidth = 520, Spacing = 3 };
 
         var isSticker = msg.KindType == MessageKindType.Sticker;
         var isVisualMediaOnly = msg.KindType is MessageKindType.Photo or MessageKindType.Gif or MessageKindType.Video
@@ -366,7 +469,6 @@ public sealed partial class ChatView : UserControl
 
         var bubbleContent = new StackPanel { Spacing = 4 };
 
-        // Sender name inside bubble top (Telegram Desktop group chat style!)
         if (!isMine && isGroup && isFirstInGroup && !isSticker && !string.IsNullOrEmpty(msg.SenderName))
         {
             bubbleContent.Children.Add(new TextBlock
@@ -379,7 +481,6 @@ public sealed partial class ChatView : UserControl
             });
         }
 
-        // Reply Quote Block
         if (msg.Quote is { } quote)
         {
             var qBarColor = AvatarPalette.ThemeBrush(this, isMine ? "TgQuoteOutBarBrush" : "TgAccentBrush");
@@ -402,11 +503,9 @@ public sealed partial class ChatView : UserControl
             });
         }
 
-        // Body content
         var metaText = BuildCompactMeta(msg);
         bubbleContent.Children.Add(BuildMessageBody(msg, bubbleFg, metaText, isVisualMediaOnly));
 
-        // Compact bottom-right timestamp + Telegram checkmarks (skipped when overlaid on media)
         if (!isVisualMediaOnly)
         {
             var metaBlock = new TextBlock
@@ -437,25 +536,28 @@ public sealed partial class ChatView : UserControl
             }
         }
 
-        // Adaptive Telegram bubble corner radii
         var radius = ComputeTelegramBubbleRadius(isMine, isFirstInGroup, isLastInGroup);
         var pad = isSticker
             ? new Thickness(2)
             : (isVisualMediaOnly ? new Thickness(3) : new Thickness(11, 7, 11, 6));
 
-        var flyout = BuildMessageContextFlyout(msg);
         var bubble = new Border
         {
             Padding = pad,
             CornerRadius = radius,
-            Background = isSticker ? new SolidColorBrush(Colors.Transparent) : bubbleBg,
+            Background = isSticker ? TransparentBrush : bubbleBg,
             BorderBrush = isSticker ? null : AvatarPalette.ThemeBrush(this, "TgBubbleBorderBrush"),
             BorderThickness = isSticker ? new Thickness(0) : new Thickness(0.75),
-            Child = bubbleContent,
-            ContextFlyout = flyout
+            Child = bubbleContent
         };
 
-        // Telegram power-user shortcut: double-click bubble to Reply!
+        // Lazy context menu (allocated ONLY on right-click — cuts per-bubble visual cost dramatically!)
+        bubble.RightTapped += (_, e) =>
+        {
+            e.Handled = true;
+            BuildMessageContextFlyout(msg).ShowAt(bubble, e.GetPosition(bubble));
+        };
+
         bubble.DoubleTapped += (_, _) =>
         {
             _replyingTo = msg;
@@ -465,7 +567,6 @@ public sealed partial class ChatView : UserControl
 
         bubbleColumn.Children.Add(bubble);
 
-        // Reactions bar
         if (msg.Reactions.Count > 0)
         {
             var rxPanel = new StackPanel
@@ -495,30 +596,37 @@ public sealed partial class ChatView : UserControl
             bubbleColumn.Children.Add(rxPanel);
         }
 
-        // Telegram-style Hover Quick-Action Pill (❤️ · ↩ · ⋯)
-        var hoverBar = BuildHoverActionPill(msg, flyout);
-        hoverBar.Opacity = 0;
-        hoverBar.IsHitTestVisible = false;
-        hoverBar.VerticalAlignment = VerticalAlignment.Center;
+        alignStack.Children.Add(bubbleColumn);
 
-        if (isMine)
+        // Lazy Hover Quick-Action Pill: created ONLY when pointer enters this message (0 elements while scrolling!)
+        Border? lazyHoverPill = null;
+        outerRow.PointerEntered += (_, _) =>
         {
-            alignStack.Children.Add(hoverBar);
-            alignStack.Children.Add(bubbleColumn);
-        }
-        else
+            if (lazyHoverPill is null)
+            {
+                lazyHoverPill = BuildHoverActionPill(msg);
+                lazyHoverPill.Opacity = 0;
+                lazyHoverPill.VerticalAlignment = VerticalAlignment.Center;
+                if (isMine) alignStack.Children.Insert(0, lazyHoverPill);
+                else alignStack.Children.Add(lazyHoverPill);
+            }
+            lazyHoverPill.IsHitTestVisible = true;
+            TelegramMotion.FadeTo(lazyHoverPill, 1f, 100);
+        };
+        outerRow.PointerExited += (_, _) =>
         {
-            alignStack.Children.Add(bubbleColumn);
-            alignStack.Children.Add(hoverBar);
-        }
+            if (lazyHoverPill is not null)
+            {
+                lazyHoverPill.IsHitTestVisible = false;
+                TelegramMotion.FadeTo(lazyHoverPill, 0f, 110);
+            }
+        };
 
-        outerRow.PointerEntered += (_, _) => { hoverBar.Opacity = 1; hoverBar.IsHitTestVisible = true; };
-        outerRow.PointerExited += (_, _) => { hoverBar.Opacity = 0; hoverBar.IsHitTestVisible = false; };
         outerRow.Children.Add(alignStack);
         return outerRow;
     }
 
-    private Border BuildHoverActionPill(ChatMessage msg, MenuFlyout contextFlyout)
+    private Border BuildHoverActionPill(ChatMessage msg)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1 };
 
@@ -529,11 +637,15 @@ public sealed partial class ChatView : UserControl
             Height = 28,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Colors.Transparent),
+            Background = TransparentBrush,
             BorderThickness = new Thickness(0)
         };
         ToolTipService.SetToolTip(heartBtn, "Thả tim");
-        heartBtn.Click += (_, _) => _engine?.ReactToMessage(msg.ConversationId, msg.Id, "❤️");
+        heartBtn.Click += (_, _) =>
+        {
+            TelegramMotion.PulseTap(heartBtn);
+            _engine?.ReactToMessage(msg.ConversationId, msg.Id, "❤️");
+        };
 
         var replyBtn = new Button
         {
@@ -542,7 +654,7 @@ public sealed partial class ChatView : UserControl
             Height = 28,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Colors.Transparent),
+            Background = TransparentBrush,
             BorderThickness = new Thickness(0)
         };
         ToolTipService.SetToolTip(replyBtn, "Trả lời");
@@ -560,11 +672,11 @@ public sealed partial class ChatView : UserControl
             Height = 28,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Colors.Transparent),
+            Background = TransparentBrush,
             BorderThickness = new Thickness(0)
         };
         ToolTipService.SetToolTip(moreBtn, "Thêm tùy chọn");
-        moreBtn.Click += (s, _) => { if (s is FrameworkElement fe) contextFlyout.ShowAt(fe); };
+        moreBtn.Click += (s, _) => { if (s is FrameworkElement fe) BuildMessageContextFlyout(msg).ShowAt(fe); };
 
         panel.Children.Add(heartBtn);
         panel.Children.Add(replyBtn);
@@ -602,17 +714,8 @@ public sealed partial class ChatView : UserControl
         const double r = 14;
         const double tight = 4;
         if (isMine)
-        {
-            var topRight = isFirst ? r : tight;
-            var bottomRight = isLast ? tight : tight;
-            return new CornerRadius(r, topRight, bottomRight, r);
-        }
-        else
-        {
-            var topLeft = isFirst ? r : tight;
-            var bottomLeft = isLast ? tight : tight;
-            return new CornerRadius(topLeft, r, r, bottomLeft);
-        }
+            return new CornerRadius(r, isFirst ? r : tight, tight, r);
+        return new CornerRadius(isFirst ? r : tight, r, r, tight);
     }
 
     private FrameworkElement BuildMessageBody(ChatMessage msg, Brush fg, string metaText, bool overlayMeta)
@@ -632,20 +735,23 @@ public sealed partial class ChatView : UserControl
             case MessageKindType.Photo or MessageKindType.Gif or MessageKindType.Sticker:
             {
                 var stack = new StackPanel { Spacing = 6 };
+                var isSt = msg.KindType == MessageKindType.Sticker;
+                var decodePx = isSt ? 180 : 420;
                 var img = new Image
                 {
-                    MaxWidth = msg.KindType == MessageKindType.Sticker ? 148 : 340,
-                    MaxHeight = msg.KindType == MessageKindType.Sticker ? 148 : 340,
+                    MaxWidth = isSt ? 148 : 340,
+                    MaxHeight = isSt ? 148 : 340,
                     Stretch = Stretch.Uniform
                 };
                 var url = msg.MediaUrl ?? msg.ThumbnailUrl;
-                _ = LoadMessageImageAsync(img, msg, url);
+                var cached = ImageCacheHelper.TryGetCached(url, decodePx);
+                if (cached is not null) img.Source = cached;
+                else _ = LoadMessageImageAsync(img, msg, url, decodePx: decodePx);
 
                 var mediaGrid = new Grid();
-                var frame = new Border { CornerRadius = new CornerRadius(11), Child = img };
-                mediaGrid.Children.Add(frame);
+                mediaGrid.Children.Add(new Border { CornerRadius = new CornerRadius(11), Child = img });
 
-                if (overlayMeta && msg.KindType != MessageKindType.Sticker)
+                if (overlayMeta && !isSt)
                 {
                     mediaGrid.Children.Add(new Border
                     {
@@ -654,8 +760,8 @@ public sealed partial class ChatView : UserControl
                         Margin = new Thickness(0, 0, 7, 7),
                         Padding = new Thickness(7, 2, 7, 2.5),
                         CornerRadius = new CornerRadius(10),
-                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
-                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                        Background = MediaOverlayBg,
+                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = WhiteBrush }
                     });
                 }
 
@@ -687,7 +793,10 @@ public sealed partial class ChatView : UserControl
             {
                 var url = msg.ThumbnailUrl ?? msg.MediaUrl;
                 var img = new Image { MaxWidth = 320, MaxHeight = 240, Stretch = Stretch.Uniform };
-                _ = LoadMessageImageAsync(img, msg, url, kind: "videoThumb");
+                var cached = ImageCacheHelper.TryGetCached(url, 380);
+                if (cached is not null) img.Source = cached;
+                else _ = LoadMessageImageAsync(img, msg, url, kind: "videoThumb", decodePx: 380);
+
                 var overlay = new Grid();
                 overlay.Children.Add(new Border { CornerRadius = new CornerRadius(11), Child = img });
                 overlay.Children.Add(new Border
@@ -698,7 +807,7 @@ public sealed partial class ChatView : UserControl
                     Background = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0)),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Child = new FontIcon { Glyph = "\uE768", FontSize = 18, Foreground = new SolidColorBrush(Colors.White) }
+                    Child = new FontIcon { Glyph = "\uE768", FontSize = 18, Foreground = WhiteBrush }
                 });
                 if (msg.DurationSec > 0)
                 {
@@ -709,8 +818,8 @@ public sealed partial class ChatView : UserControl
                         Margin = new Thickness(8, 8, 0, 0),
                         Padding = new Thickness(7, 2, 7, 2),
                         CornerRadius = new CornerRadius(8),
-                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
-                        Child = new TextBlock { Text = TimeSpan.FromSeconds(msg.DurationSec).ToString(@"m\:ss"), FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                        Background = MediaOverlayBg,
+                        Child = new TextBlock { Text = TimeSpan.FromSeconds(msg.DurationSec).ToString(@"m\:ss"), FontSize = 10.5, Foreground = WhiteBrush }
                     });
                 }
                 if (overlayMeta)
@@ -722,8 +831,8 @@ public sealed partial class ChatView : UserControl
                         Margin = new Thickness(0, 0, 7, 7),
                         Padding = new Thickness(7, 2, 7, 2.5),
                         CornerRadius = new CornerRadius(10),
-                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
-                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                        Background = MediaOverlayBg,
+                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = WhiteBrush }
                     });
                 }
                 overlay.Tapped += async (_, _) =>
@@ -739,15 +848,14 @@ public sealed partial class ChatView : UserControl
             case MessageKindType.Voice:
             {
                 var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, MinWidth = 170 };
-                var playCircle = new Border
+                row.Children.Add(new Border
                 {
                     Width = 36,
                     Height = 36,
                     CornerRadius = new CornerRadius(18),
                     Background = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
-                    Child = new FontIcon { Glyph = "\uE768", FontSize = 14, Foreground = new SolidColorBrush(Colors.White) }
-                };
-                row.Children.Add(playCircle);
+                    Child = new FontIcon { Glyph = "\uE768", FontSize = 14, Foreground = WhiteBrush }
+                });
                 var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
                 meta.Children.Add(new TextBlock { Text = "Tin nhắn thoại", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = fg });
                 meta.Children.Add(new TextBlock
@@ -768,15 +876,14 @@ public sealed partial class ChatView : UserControl
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-                var iconBadge = new Border
+                grid.Children.Add(new Border
                 {
                     Width = 40,
                     Height = 40,
                     CornerRadius = new CornerRadius(20),
                     Background = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
-                    Child = new FontIcon { Glyph = "\uE7C3", FontSize = 17, Foreground = new SolidColorBrush(Colors.White) }
-                };
-                grid.Children.Add(iconBadge);
+                    Child = new FontIcon { Glyph = "\uE7C3", FontSize = 17, Foreground = WhiteBrush }
+                });
 
                 var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 1 };
                 info.Children.Add(new TextBlock { Text = msg.FileName ?? msg.Text, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = fg, TextWrapping = TextWrapping.Wrap });
@@ -785,7 +892,7 @@ public sealed partial class ChatView : UserControl
                 Grid.SetColumn(info, 1);
                 grid.Children.Add(info);
 
-                var btn = new Button { Content = grid, Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0) };
+                var btn = new Button { Content = grid, Background = TransparentBrush, BorderThickness = new Thickness(0), Padding = new Thickness(0) };
                 btn.Click += (_, _) => { if (!string.IsNullOrEmpty(msg.MediaUrl)) _engine?.OpenLocalOrWebUrl(msg.MediaUrl); };
                 return btn;
             }
@@ -886,14 +993,14 @@ public sealed partial class ChatView : UserControl
         }
     }
 
-    private async Task LoadMessageImageAsync(Image img, ChatMessage msg, string? url, string kind = "photo")
+    private async Task LoadMessageImageAsync(Image img, ChatMessage msg, string? url, string kind = "photo", int decodePx = 420)
     {
         if (_engine is null) return;
-        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine.MediaLoader);
+        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine.MediaLoader, decodePx);
         if (src is null)
         {
             var local = await _engine.ResolveMediaLocalPathAsync(msg.ConversationId, msg.Id, kind);
-            if (local is not null) src = await ImageCacheHelper.LoadUrlAsync(local, _engine.MediaLoader);
+            if (local is not null) src = await ImageCacheHelper.LoadUrlAsync(local, _engine.MediaLoader, decodePx);
         }
         if (src is not null) img.Source = src;
     }
@@ -964,16 +1071,32 @@ public sealed partial class ChatView : UserControl
         return menu;
     }
 
-    // ---- Scroll FAB ----
+    // ---- Scroll FAB (GPU Spring Pop) ----
 
     private void OnMessagesViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
         var distFromBottom = MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset;
-        ScrollBottomFab.Visibility = distFromBottom > 180 ? Visibility.Visible : Visibility.Collapsed;
+        if (distFromBottom > 180) ShowFab();
+        else HideFab();
+    }
+
+    private void ShowFab()
+    {
+        if (_fabShown) return;
+        _fabShown = true;
+        TelegramMotion.PopShow(ScrollBottomFab, 160);
+    }
+
+    private void HideFab()
+    {
+        if (!_fabShown) return;
+        _fabShown = false;
+        TelegramMotion.PopHide(ScrollBottomFab, 120);
     }
 
     private void OnScrollBottomClick(object sender, RoutedEventArgs e)
     {
+        TelegramMotion.PulseTap(ScrollBottomFab);
         MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: false);
     }
 
@@ -1002,6 +1125,7 @@ public sealed partial class ChatView : UserControl
             if (!shift)
             {
                 e.Handled = true;
+                TelegramMotion.PulseTap(SendBtn);
                 _ = SendCurrentTextAsync();
             }
         }
@@ -1021,6 +1145,7 @@ public sealed partial class ChatView : UserControl
                 var candidates = await _engine.GetMentionCandidatesAsync(_engine.OpenConversationId, query, _pendingMentions.Select(m => m.Uid).ToList());
                 if (candidates.Count > 0)
                 {
+                    var wasHidden = MentionPanel.Visibility != Visibility.Visible;
                     MentionChips.Children.Clear();
                     foreach (var c in candidates.Take(8))
                     {
@@ -1033,6 +1158,7 @@ public sealed partial class ChatView : UserControl
                         MentionChips.Children.Add(chip);
                     }
                     MentionPanel.Visibility = Visibility.Visible;
+                    if (wasHidden) TelegramMotion.FadeSlideIn(MentionPanel, 0f, 6f, 130);
                     return;
                 }
             }
@@ -1078,9 +1204,11 @@ public sealed partial class ChatView : UserControl
             ReplyBanner.Visibility = Visibility.Collapsed;
             return;
         }
+        var wasHidden = ReplyBanner.Visibility != Visibility.Visible;
         ReplyAuthorText.Text = $"Trả lời {(_replyingTo.IsMine ? "chính mình" : _replyingTo.SenderName)}";
         ReplyPreviewText.Text = _replyingTo.Text;
         ReplyBanner.Visibility = Visibility.Visible;
+        if (wasHidden) TelegramMotion.FadeSlideIn(ReplyBanner, 0f, 8f, 145);
     }
 
     private async void OnPickMediaClick(object sender, RoutedEventArgs e) => await PickAndSendFilesAsync(asDocuments: false);
@@ -1191,14 +1319,16 @@ public sealed partial class ChatView : UserControl
         foreach (var s in stickers.Take(48))
         {
             var img = new Image { Width = 68, Height = 68, Stretch = Stretch.Uniform, Tag = s };
-            _ = LoadSimpleImageAsync(img, s.Url);
+            var cached = ImageCacheHelper.TryGetCached(s.Url, 96);
+            if (cached is not null) img.Source = cached;
+            else _ = LoadSimpleImageAsync(img, s.Url, 96);
             StickerGrid.Items.Add(img);
         }
     }
 
-    private async Task LoadSimpleImageAsync(Image img, string url)
+    private async Task LoadSimpleImageAsync(Image img, string url, int decodePx)
     {
-        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine?.MediaLoader);
+        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine?.MediaLoader, decodePx);
         if (src is not null) img.Source = src;
     }
 
@@ -1236,10 +1366,10 @@ public sealed partial class ChatView : UserControl
             {
                 Height = 2.5,
                 CornerRadius = new CornerRadius(1.5),
-                Background = active ? accent : new SolidColorBrush(Colors.Transparent)
+                Background = active ? accent : TransparentBrush
             });
             var k = key;
-            var host = new Border { Background = new SolidColorBrush(Colors.Transparent), Child = stack };
+            var host = new Border { Background = TransparentBrush, Child = stack };
             host.Tapped += (_, _) =>
             {
                 _sharedKind = k;
@@ -1255,7 +1385,11 @@ public sealed partial class ChatView : UserControl
         var open = InspectorToggle.IsChecked == true;
         InspectorPane.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         InspectorColumn.Width = open ? new GridLength(306) : new GridLength(0);
-        if (open) _ = LoadSharedMediaAsync();
+        if (open)
+        {
+            TelegramMotion.SlideInFromRight(InspectorPane, 34f, 190);
+            _ = LoadSharedMediaAsync();
+        }
     }
 
     private void OnCloseInspectorClick(object sender, RoutedEventArgs e)
@@ -1280,7 +1414,6 @@ public sealed partial class ChatView : UserControl
 
         if (_sharedKind == "images")
         {
-            // Telegram-style crisp 3-column photo grid!
             var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
             for (var c = 0; c < 3; c++)
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1295,7 +1428,10 @@ public sealed partial class ChatView : UserControl
                 var item = items[idx];
                 var img = new Image { Stretch = Stretch.UniformToFill };
                 var url = item.ThumbnailUrl ?? item.MediaUrl;
-                _ = LoadMessageImageAsync(img, item, url);
+                var cached = ImageCacheHelper.TryGetCached(url, 150);
+                if (cached is not null) img.Source = cached;
+                else _ = LoadMessageImageAsync(img, item, url, decodePx: 150);
+
                 var tile = new Border
                 {
                     CornerRadius = new CornerRadius(6),
@@ -1361,7 +1497,11 @@ public sealed partial class ChatView : UserControl
         }
     }
 
-    private void OnSendClick(object sender, RoutedEventArgs e) => _ = SendCurrentTextAsync();
+    private void OnSendClick(object sender, RoutedEventArgs e)
+    {
+        TelegramMotion.PulseTap(SendBtn);
+        _ = SendCurrentTextAsync();
+    }
     private void OnCancelReply(object sender, RoutedEventArgs e) { _replyingTo = null; UpdateReplyBanner(); }
     private void OnLoadOlderClick(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.LoadOlderMessages(id); }
     private void OnUnpinTopClick(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id && _engine.CurrentPins.Items.Count > 0) _ = _engine.UnpinItemAsync(id, _engine.CurrentPins.Items[0].Ref); }

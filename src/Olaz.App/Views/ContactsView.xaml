@@ -103,9 +103,18 @@
             </Border>
         </StackPanel>
 
-        <!-- Clean Telegram Contact Rows -->
+        <!-- Virtualized Telegram Contact Rows -->
         <ScrollViewer x:Name="ListScroller" Grid.Row="2" Padding="14,6,14,20">
-            <StackPanel x:Name="ItemsStack" Spacing="2" MaxWidth="760" HorizontalAlignment="Left" Width="680" />
+            <ItemsRepeater
+                x:Name="ContactsRepeater"
+                MaxWidth="760"
+                HorizontalAlignment="Left"
+                Width="680"
+                ElementPrepared="OnContactElementPrepared">
+                <ItemsRepeater.Layout>
+                    <StackLayout Spacing="2" />
+                </ItemsRepeater.Layout>
+            </ItemsRepeater>
         </ScrollViewer>
     </Grid>
 </UserControl>

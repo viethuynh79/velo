@@ -21,6 +21,7 @@
                         <ComboBoxItem Content="Tối (Dark)" Tag="Dark" />
                     </ComboBox>
                     <ComboBox x:Name="BackdropCombo" Grid.Column="1" Header="Chất liệu nền (Backdrop)" HorizontalAlignment="Stretch" SelectionChanged="OnBackdropChanged">
+                        <ComboBoxItem Content="Thuần Telegram (Nhanh nhất)" Tag="None" />
                         <ComboBoxItem Content="Mica Alt (Windows 11)" Tag="MicaAlt" />
                         <ComboBoxItem Content="Mica" Tag="Mica" />
                         <ComboBoxItem Content="Desktop Acrylic" Tag="Acrylic" />

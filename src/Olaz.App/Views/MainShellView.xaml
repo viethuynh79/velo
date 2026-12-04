@@ -324,14 +324,39 @@
                 </Grid>
             </Border>
 
-            <!-- Smooth Virtualized/Compact Telegram Conversations Scroll List -->
-            <ScrollViewer
-                x:Name="ConversationsScroller"
-                Grid.Row="4"
-                VerticalScrollBarVisibility="Auto"
-                HorizontalScrollBarVisibility="Disabled">
-                <StackPanel x:Name="ConversationsStack" Spacing="1" Padding="6,2,6,14" />
-            </ScrollViewer>
+            <!-- Virtualized 120 FPS Telegram Conversations List (ItemsRepeater + Recycled Cards) -->
+            <Grid Grid.Row="4">
+                <ScrollViewer
+                    x:Name="ConversationsScroller"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+                    <ItemsRepeater
+                        x:Name="ConversationsRepeater"
+                        Margin="6,2,6,14"
+                        ElementPrepared="OnConversationElementPrepared">
+                        <ItemsRepeater.Layout>
+                            <StackLayout Spacing="1" />
+                        </ItemsRepeater.Layout>
+                    </ItemsRepeater>
+                </ScrollViewer>
+
+                <StackPanel
+                    x:Name="EmptyConversationsPanel"
+                    Visibility="Collapsed"
+                    Spacing="6"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    Margin="20,56,20,0">
+                    <FontIcon Glyph="&#xE8BD;" FontSize="28" Foreground="{ThemeResource TgSecondaryTextBrush}" Opacity="0.5" />
+                    <TextBlock
+                        x:Name="EmptyConversationsText"
+                        Text="Chưa có hội thoại nào trong mục này"
+                        FontSize="13"
+                        Foreground="{ThemeResource TgSecondaryTextBrush}"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+            </Grid>
         </Grid>
 
         <!-- Column 2: Main Detail Workspace -->

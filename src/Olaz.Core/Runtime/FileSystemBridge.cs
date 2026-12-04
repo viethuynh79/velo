@@ -346,14 +346,46 @@ public static class FileSystemBridge
         foreach (var name in new[] { "getQosLog", "getActionLog", "readUptimeLog" })
             bridge.Async($"$zFileManager.{name}", _ => Task.FromResult<object?>(""));
 
-        bridge.Async("$zFileManager.readLogRange", _ =>
-            Task.FromResult<object?>(new Dictionary<string, object?> { ["type"] = "ERROR" }));
+        // Lightweight in-memory header store for Zalo's binary .calf log instructions
+        // so ZLOG._flush never spins in an exponential-backoff retry loop.
+        var binaryLogHeaders = new System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+        bridge.Async("$zFileManager.initBinaryLogFile", args =>
+        {
+            var file = args.GetString(0) ?? "";
+            var initBytes = args.GetBytes(1) ?? [];
+            binaryLogHeaders[file] = initBytes;
+            return Task.FromResult<object?>(new Dictionary<string, object?> { ["type"] = "OK" });
+        });
+
+        bridge.Async("$zFileManager.readLogRange", args =>
+        {
+            var file = args.GetString(0) ?? "";
+            var offset = args.GetInt(1) ?? 0;
+            var length = args.GetInt(2) ?? 8;
+            if (binaryLogHeaders.TryGetValue(file, out var buf) && offset == 0 && buf.Length >= length)
+            {
+                var slice = new byte[length];
+                Buffer.BlockCopy(buf, 0, slice, 0, length);
+                return Task.FromResult<object?>(new Dictionary<string, object?> { ["type"] = "OK", ["data"] = slice });
+            }
+            return Task.FromResult<object?>(new Dictionary<string, object?> { ["type"] = "ERROR" });
+        });
+
+        bridge.Async("$zFileManager.writeLogRange", args =>
+        {
+            var file = args.GetString(0) ?? "";
+            var offset = args.GetInt(1) ?? 0;
+            var data = args.GetBytes(2) ?? [];
+            if (offset == 0 && data.Length <= 64)
+                binaryLogHeaders[file] = data;
+            return Task.FromResult<object?>(new Dictionary<string, object?> { ["type"] = "OK" });
+        });
 
         foreach (var name in new[]
                  {
                      "removeQosLog", "removeActionLog", "writeActionLog", "writeUptimeLog", "truncateFileUpto",
-                     "cleanupLogFileDescriptors", "initBinaryLogFile", "sealCalfLog", "mergeCalfLogGroup",
-                     "writeLogRange", "trustBlob"
+                     "cleanupLogFileDescriptors", "sealCalfLog", "mergeCalfLogGroup", "trustBlob"
                  })
         {
             bridge.Async($"$zFileManager.{name}", _ => Task.FromResult<object?>(null));

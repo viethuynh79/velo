@@ -8,15 +8,34 @@ using Windows.Storage.Streams;
 namespace Olaz.App.Helpers;
 
 /// <summary>
-/// Loads remote Zalo CDN images (via <see cref="MediaLoader"/> with Zalo headers, disk cache &amp; DoH fallback),
-/// local disk files, and raw PNG/SVG bytes into WinUI 3 <see cref="ImageSource"/> instances.
+/// High-performance image loader &amp; decoded <see cref="ImageSource"/> LRU cache for Velo:
+/// - Synchronous O(1) hit via <see cref="TryGetCached"/> eliminates avatar flicker on virtualized recycling.
+/// - Downscales decoded bitmaps via <see cref="BitmapImage.DecodePixelWidth"/> to keep VRAM &amp; UI decode latency minimal.
+/// - Deduplicates concurrent network/disk reads for identical URLs across messages &amp; rows.
 /// </summary>
 public static class ImageCacheHelper
 {
-    private static readonly ConcurrentDictionary<string, byte[]> MemoryBytes = new(StringComparer.Ordinal);
-    private const int MaxMemoryEntries = 250;
+    private const int MaxDecodedEntries = 450;
+    private const int MaxRawByteEntries = 200;
 
-    public static async Task<ImageSource?> FromBytesAsync(byte[] bytes, bool isSvg = false)
+    private static readonly Dictionary<string, ImageSource> DecodedCache = new(StringComparer.Ordinal);
+    private static readonly Queue<string> DecodedOrder = new();
+    private static readonly ConcurrentDictionary<string, byte[]> RawBytes = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, Task<byte[]?>> InFlight = new(StringComparer.Ordinal);
+
+    private static string CacheKey(string url, int decodePixelWidth) =>
+        decodePixelWidth > 0 ? $"{decodePixelWidth}|{url}" : url;
+
+    /// <summary>
+    /// Fast UI-thread synchronous cache check so recycled rows display avatars on frame 0 with zero flicker.
+    /// </summary>
+    public static ImageSource? TryGetCached(string? url, int decodePixelWidth = 0)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        return DecodedCache.TryGetValue(CacheKey(url, decodePixelWidth), out var src) ? src : null;
+    }
+
+    public static async Task<ImageSource?> FromBytesAsync(byte[] bytes, bool isSvg = false, int decodePixelWidth = 0)
     {
         if (bytes.Length == 0) return null;
         try
@@ -26,11 +45,16 @@ public static class ImageCacheHelper
             ras.Seek(0);
             if (isSvg)
             {
-                var svg = new SvgImageSource { RasterizePixelWidth = 512, RasterizePixelHeight = 512 };
+                var svg = new SvgImageSource { RasterizePixelWidth = decodePixelWidth > 0 ? decodePixelWidth : 512, RasterizePixelHeight = decodePixelWidth > 0 ? decodePixelWidth : 512 };
                 await svg.SetSourceAsync(ras);
                 return svg;
             }
             var bmp = new BitmapImage();
+            if (decodePixelWidth > 0)
+            {
+                bmp.DecodePixelType = DecodePixelType.Logical;
+                bmp.DecodePixelWidth = decodePixelWidth;
+            }
             await bmp.SetSourceAsync(ras);
             return bmp;
         }
@@ -40,48 +64,89 @@ public static class ImageCacheHelper
         }
     }
 
-    public static async Task<ImageSource?> LoadUrlAsync(string? url, MediaLoader? loader)
+    public static async Task<ImageSource?> LoadUrlAsync(string? url, MediaLoader? loader, int decodePixelWidth = 0)
     {
         if (string.IsNullOrWhiteSpace(url)) return null;
 
-        if (Path.IsPathRooted(url) && File.Exists(url))
-        {
-            try
-            {
-                var fileBytes = await File.ReadAllBytesAsync(url);
-                return await FromBytesAsync(fileBytes, url.EndsWith(".svg", StringComparison.OrdinalIgnoreCase));
-            }
-            catch { return null; }
-        }
+        var key = CacheKey(url, decodePixelWidth);
+        if (DecodedCache.TryGetValue(key, out var hit))
+            return hit;
 
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "https" && uri.Scheme != "http"))
+        byte[]? bytes = null;
+        var isSvg = url.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);
+
+        if (Path.IsPathRooted(url))
+        {
+            if (File.Exists(url))
+            {
+                try { bytes = await File.ReadAllBytesAsync(url).ConfigureAwait(true); } catch { return null; }
+            }
+            else
+            {
+                return null;
+            }
+        }
+        else if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "https" || uri.Scheme == "http"))
+        {
+            if (!RawBytes.TryGetValue(url, out bytes))
+            {
+                bytes = await FetchDeduplicatedAsync(url, uri, loader).ConfigureAwait(true);
+            }
+        }
+        else
+        {
             return null;
-
-        if (MemoryBytes.TryGetValue(url, out var cached))
-            return await FromBytesAsync(cached);
-
-        if (loader is not null)
-        {
-            try
-            {
-                var bytes = await loader.GetBytesAsync(uri);
-                if (bytes.Length > 0)
-                {
-                    if (MemoryBytes.Count >= MaxMemoryEntries) MemoryBytes.Clear();
-                    MemoryBytes[url] = bytes;
-                    return await FromBytesAsync(bytes);
-                }
-            }
-            catch { }
         }
 
+        if (bytes is not { Length: > 0 }) return null;
+
+        // Re-check decoded cache in case another caller decoded it while we awaited bytes
+        if (DecodedCache.TryGetValue(key, out hit))
+            return hit;
+
+        var img = await FromBytesAsync(bytes, isSvg, decodePixelWidth);
+        if (img is not null)
+        {
+            StoreDecoded(key, img);
+        }
+        return img;
+    }
+
+    private static Task<byte[]?> FetchDeduplicatedAsync(string url, Uri uri, MediaLoader? loader)
+    {
+        return InFlight.GetOrAdd(url, _ => FetchBytesInternalAsync(url, uri, loader));
+    }
+
+    private static async Task<byte[]?> FetchBytesInternalAsync(string url, Uri uri, MediaLoader? loader)
+    {
         try
         {
-            return new BitmapImage(uri);
+            if (loader is null) return null;
+            var data = await loader.GetBytesAsync(uri).ConfigureAwait(false);
+            if (data.Length > 0)
+            {
+                if (RawBytes.Count >= MaxRawByteEntries) RawBytes.Clear();
+                RawBytes[url] = data;
+                return data;
+            }
+            return null;
         }
         catch
         {
             return null;
         }
+        finally
+        {
+            InFlight.TryRemove(url, out _);
+        }
+    }
+
+    private static void StoreDecoded(string key, ImageSource source)
+    {
+        if (DecodedCache.ContainsKey(key)) return;
+        while (DecodedOrder.Count >= MaxDecodedEntries && DecodedOrder.TryDequeue(out var oldest))
+            DecodedCache.Remove(oldest);
+        DecodedCache[key] = source;
+        DecodedOrder.Enqueue(key);
     }
 }

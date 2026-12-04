@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -11,13 +12,39 @@ namespace Olaz.App.Views;
 
 public sealed partial class ContactsView : UserControl
 {
+    private enum ContactEntryKind { Header, Empty, Peer, RequestReceived, RequestSent }
+
+    private sealed record ContactEntry(
+        ContactEntryKind Kind,
+        string Id,
+        string Title,
+        string Subtitle,
+        string? AvatarUrl,
+        bool Online);
+
+    private sealed class ContactElementFactory : IElementFactory
+    {
+        private readonly Stack<Grid> _pool = new();
+        public UIElement GetElement(ElementFactoryGetArgs args) =>
+            _pool.Count > 0 ? _pool.Pop() : new Grid();
+        public void RecycleElement(ElementFactoryRecycleArgs args)
+        {
+            if (args.Element is Grid g) { g.Children.Clear(); g.Tag = null; _pool.Push(g); }
+        }
+    }
+
     private ZaloEngine? _engine;
     private string _query = "";
     private string _activeTab = "friends"; // friends | groups | requests | find
+    private readonly ObservableCollection<ContactEntry> _entries = [];
+    private readonly ContactElementFactory _factory = new();
+    private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
 
     public ContactsView()
     {
         InitializeComponent();
+        ContactsRepeater.ItemTemplate = _factory;
+        ContactsRepeater.ItemsSource = _entries;
         ActualThemeChanged += (_, _) => Rebuild();
     }
 
@@ -51,7 +78,12 @@ public sealed partial class ContactsView : UserControl
                 Content = label
             };
             var k = key;
-            btn.Click += (_, _) => { _activeTab = k; Rebuild(); };
+            btn.Click += (_, _) =>
+            {
+                _activeTab = k;
+                Rebuild();
+                TelegramMotion.FadeSlideIn(ListScroller, 0f, 6f, 130);
+            };
             TabsPanel.Children.Add(btn);
         }
     }
@@ -73,7 +105,7 @@ public sealed partial class ContactsView : UserControl
             return;
         }
 
-        ItemsStack.Children.Clear();
+        var next = new List<ContactEntry>();
         var needle = ContactsState.FoldVietnamese(_query.Trim());
 
         if (_activeTab == "friends")
@@ -86,26 +118,20 @@ public sealed partial class ContactsView : UserControl
 
             if (friends.Count == 0)
             {
-                ItemsStack.Children.Add(EmptyText(c.FriendsLoaded ? "Không tìm thấy bạn bè phù hợp." : "Đang tải danh sách bạn bè…"));
-                return;
+                next.Add(new ContactEntry(ContactEntryKind.Empty, "", c.FriendsLoaded ? "Không tìm thấy bạn bè phù hợp." : "Đang tải danh sách bạn bè…", "", null, false));
             }
-
-            string? lastSec = null;
-            foreach (var f in friends)
+            else
             {
-                if (f.Section != lastSec)
+                string? lastSec = null;
+                foreach (var f in friends)
                 {
-                    lastSec = f.Section;
-                    ItemsStack.Children.Add(new TextBlock
+                    if (f.Section != lastSec)
                     {
-                        Text = lastSec,
-                        FontSize = 12,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
-                        Margin = new Thickness(12, 12, 0, 4)
-                    });
+                        lastSec = f.Section;
+                        next.Add(new ContactEntry(ContactEntryKind.Header, lastSec, lastSec, "", null, false));
+                    }
+                    next.Add(new ContactEntry(ContactEntryKind.Peer, f.Id, f.Name, f.Online ? "Đang hoạt động" : f.ZaloName, f.AvatarUrl, f.Online));
                 }
-                ItemsStack.Children.Add(BuildContactRow(f.Id, f.Name, f.Online ? "Đang hoạt động" : f.ZaloName, f.AvatarUrl, f.Online, () => _engine.OpenConversation(f.Id)));
             }
         }
         else if (_activeTab == "groups")
@@ -116,67 +142,104 @@ public sealed partial class ContactsView : UserControl
                 .ToList();
 
             if (groups.Count == 0)
-            {
-                ItemsStack.Children.Add(EmptyText(c.GroupsLoaded ? "Chưa có nhóm nào." : "Đang tải danh sách nhóm…"));
-                return;
-            }
-
-            foreach (var g in groups)
-                ItemsStack.Children.Add(BuildContactRow(g.Id, g.Name, $"{g.Members} thành viên", g.AvatarUrl, false, () => _engine.OpenConversation(g.Id)));
+                next.Add(new ContactEntry(ContactEntryKind.Empty, "", c.GroupsLoaded ? "Chưa có nhóm nào." : "Đang tải danh sách nhóm…", "", null, false));
+            else
+                foreach (var g in groups)
+                    next.Add(new ContactEntry(ContactEntryKind.Peer, g.Id, g.Name, $"{g.Members} thành viên", g.AvatarUrl, false));
         }
         else if (_activeTab == "requests")
         {
-            ItemsStack.Children.Add(new TextBlock
-            {
-                Text = $"Lời mời đã nhận ({c.Received.Count})",
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 13,
-                Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
-                Margin = new Thickness(8, 8, 0, 6)
-            });
-            if (c.Received.Count == 0) ItemsStack.Children.Add(EmptyText("Không có lời mời kết bạn nào."));
-            foreach (var req in c.Received)
-                ItemsStack.Children.Add(BuildRequestRow(req, isReceived: true));
+            next.Add(new ContactEntry(ContactEntryKind.Header, "rec", $"Lời mời đã nhận ({c.Received.Count})", "", null, false));
+            if (c.Received.Count == 0)
+                next.Add(new ContactEntry(ContactEntryKind.Empty, "", "Không có lời mời kết bạn nào.", "", null, false));
+            else
+                foreach (var req in c.Received)
+                    next.Add(new ContactEntry(ContactEntryKind.RequestReceived, req.Id, req.Name, req.Message, req.AvatarUrl, false));
 
-            ItemsStack.Children.Add(new TextBlock
-            {
-                Text = $"Lời mời đã gửi ({c.Sent.Count})",
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 13,
-                Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
-                Margin = new Thickness(8, 16, 0, 6)
-            });
-            if (c.Sent.Count == 0) ItemsStack.Children.Add(EmptyText("Chưa gửi lời mời nào."));
-            foreach (var req in c.Sent)
-                ItemsStack.Children.Add(BuildRequestRow(req, isReceived: false));
+            next.Add(new ContactEntry(ContactEntryKind.Header, "sent", $"Lời mời đã gửi ({c.Sent.Count})", "", null, false));
+            if (c.Sent.Count == 0)
+                next.Add(new ContactEntry(ContactEntryKind.Empty, "", "Chưa gửi lời mời nào.", "", null, false));
+            else
+                foreach (var req in c.Sent)
+                    next.Add(new ContactEntry(ContactEntryKind.RequestSent, req.Id, req.Name, req.Message, req.AvatarUrl, false));
         }
+
+        // In-place diff for smooth virtualized updates
+        for (var i = 0; i < next.Count; i++)
+        {
+            if (i < _entries.Count)
+            {
+                if (_entries[i] != next[i]) _entries[i] = next[i];
+            }
+            else
+            {
+                _entries.Add(next[i]);
+            }
+        }
+        while (_entries.Count > next.Count)
+            _entries.RemoveAt(_entries.Count - 1);
     }
 
-    private FrameworkElement BuildContactRow(string id, string title, string subtitle, string? avatarUrl, bool online, Action onOpen)
+    private void OnContactElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        if (args.Element is not Grid slot) return;
+        if (args.Index < 0 || args.Index >= _entries.Count) return;
+
+        var entry = _entries[args.Index];
+        if (ReferenceEquals(slot.Tag, entry) && slot.Children.Count > 0) return;
+
+        slot.Tag = entry;
+        slot.Children.Clear();
+
+        FrameworkElement visual = entry.Kind switch
+        {
+            ContactEntryKind.Header => new TextBlock
+            {
+                Text = entry.Title,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
+                Margin = new Thickness(12, 12, 0, 4)
+            },
+            ContactEntryKind.Empty => new TextBlock
+            {
+                Text = entry.Title,
+                FontSize = 13,
+                Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"),
+                Margin = new Thickness(12, 8, 0, 8)
+            },
+            ContactEntryKind.Peer => BuildContactRow(entry),
+            ContactEntryKind.RequestReceived => BuildRequestRow(entry, isReceived: true),
+            ContactEntryKind.RequestSent => BuildRequestRow(entry, isReceived: false),
+            _ => new Border()
+        };
+        slot.Children.Add(visual);
+    }
+
+    private FrameworkElement BuildContactRow(ContactEntry entry)
     {
         var grid = new Grid { Padding = new Thickness(12, 8, 12, 8), ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        grid.Children.Add(AvatarPalette.BuildCircleAvatar(id, title, 42, avatarUrl, _engine?.MediaLoader, showOnlineDot: online));
+        grid.Children.Add(AvatarPalette.BuildCircleAvatar(entry.Id, entry.Title, 42, entry.AvatarUrl, _engine?.MediaLoader, showOnlineDot: entry.Online));
 
         var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 1 };
         textStack.Children.Add(new TextBlock
         {
-            Text = title,
+            Text = entry.Title,
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             Foreground = AvatarPalette.ThemeBrush(this, "TgPrimaryTextBrush"),
             TextTrimming = TextTrimming.CharacterEllipsis
         });
-        if (!string.IsNullOrEmpty(subtitle))
+        if (!string.IsNullOrEmpty(entry.Subtitle))
         {
             textStack.Children.Add(new TextBlock
             {
-                Text = subtitle,
+                Text = entry.Subtitle,
                 FontSize = 12,
-                Foreground = online
+                Foreground = entry.Online
                     ? AvatarPalette.ThemeBrush(this, "TgAccentBrush")
                     : AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"),
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -188,45 +251,47 @@ public sealed partial class ContactsView : UserControl
         var row = new Border
         {
             CornerRadius = new CornerRadius(10),
-            Background = new SolidColorBrush(Colors.Transparent),
+            Background = TransparentBrush,
             Child = grid
         };
+        var id = entry.Id;
         row.PointerEntered += (_, _) => row.Background = AvatarPalette.ThemeBrush(this, "TgRowHoverBrush");
-        row.PointerExited += (_, _) => row.Background = new SolidColorBrush(Colors.Transparent);
-        row.Tapped += (_, _) => onOpen();
+        row.PointerExited += (_, _) => row.Background = TransparentBrush;
+        row.Tapped += (_, _) => _engine?.OpenConversation(id);
         return row;
     }
 
-    private FrameworkElement BuildRequestRow(FriendRequestItem req, bool isReceived)
+    private FrameworkElement BuildRequestRow(ContactEntry entry, bool isReceived)
     {
         var grid = new Grid { Padding = new Thickness(12, 10, 12, 10), ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        grid.Children.Add(AvatarPalette.BuildCircleAvatar(req.Id, req.Name, 44, req.AvatarUrl, _engine?.MediaLoader));
+        grid.Children.Add(AvatarPalette.BuildCircleAvatar(entry.Id, entry.Title, 44, entry.AvatarUrl, _engine?.MediaLoader));
 
         var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
-        stack.Children.Add(new TextBlock { Text = req.Name, FontWeight = FontWeights.SemiBold, FontSize = 14 });
-        if (!string.IsNullOrEmpty(req.Message))
-            stack.Children.Add(new TextBlock { Text = req.Message, FontSize = 12, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap });
+        stack.Children.Add(new TextBlock { Text = entry.Title, FontWeight = FontWeights.SemiBold, FontSize = 14 });
+        if (!string.IsNullOrEmpty(entry.Subtitle))
+            stack.Children.Add(new TextBlock { Text = entry.Subtitle, FontSize = 12, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap });
         Grid.SetColumn(stack, 1);
         grid.Children.Add(stack);
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var rid = entry.Id;
         if (isReceived)
         {
             var accept = new Button { Content = "Đồng ý", Style = (Style)Application.Current.Resources["AccentButtonStyle"], CornerRadius = new CornerRadius(8) };
-            accept.Click += (_, _) => _engine?.AcceptFriendRequest(req.Id);
+            accept.Click += (_, _) => _engine?.AcceptFriendRequest(rid);
             var decline = new Button { Content = "Từ chối", CornerRadius = new CornerRadius(8) };
-            decline.Click += (_, _) => _engine?.DeclineFriendRequest(req.Id);
+            decline.Click += (_, _) => _engine?.DeclineFriendRequest(rid);
             actions.Children.Add(accept);
             actions.Children.Add(decline);
         }
         else
         {
             var cancel = new Button { Content = "Thu hồi", CornerRadius = new CornerRadius(8) };
-            cancel.Click += (_, _) => _engine?.CancelFriendRequest(req.Id);
+            cancel.Click += (_, _) => _engine?.CancelFriendRequest(rid);
             actions.Children.Add(cancel);
         }
         Grid.SetColumn(actions, 2);
@@ -265,14 +330,6 @@ public sealed partial class ContactsView : UserControl
             FoundUserCard.Visibility = Visibility.Collapsed;
         }
     }
-
-    private TextBlock EmptyText(string text) => new()
-    {
-        Text = text,
-        FontSize = 13,
-        Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"),
-        Margin = new Thickness(12, 8, 0, 8)
-    };
 
     private void OnRefreshClick(object sender, RoutedEventArgs e) => _engine?.RefreshContacts();
     private void OnFilterChanged(object sender, TextChangedEventArgs e) { _query = FilterBox.Text ?? ""; Rebuild(); }

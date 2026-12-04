@@ -21,15 +21,15 @@ public sealed partial class MainWindow : Window
     private readonly ZaloEngine _engine;
     private Window? _debugWindow;
     private ElementTheme _currentTheme = ElementTheme.Default;
-    private string _currentBackdrop = "MicaAlt";
+    private string _currentBackdrop = "None";
     private bool _confirmDialogOpen;
 
     public MainWindow()
     {
         InitializeComponent();
 
-        // Native Windows 11 Mica Alt backdrop + slim Telegram integrated titlebar
-        ApplyBackdrop("MicaAlt");
+        // Zero-overhead solid Telegram canvas by default (Mica/Acrylic still selectable in Settings)
+        ApplyBackdrop("None");
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         ConfigureWindowChrome();
@@ -69,11 +69,11 @@ public sealed partial class MainWindow : Window
                     if (_engine.DeleteUndo is { } u)
                     {
                         DeleteUndoText.Text = $"{u.Count} tin nhắn đã xóa";
-                        DeleteUndoBar.Visibility = Visibility.Visible;
+                        TelegramMotion.PopShow(DeleteUndoBar, 150);
                     }
                     else
                     {
-                        DeleteUndoBar.Visibility = Visibility.Collapsed;
+                        TelegramMotion.PopHide(DeleteUndoBar, 120);
                     }
                     break;
                 case nameof(ZaloEngine.ComposerConfirm):
@@ -116,9 +116,10 @@ public sealed partial class MainWindow : Window
         _currentBackdrop = kind;
         SystemBackdrop = kind switch
         {
+            "MicaAlt" => new MicaBackdrop { Kind = MicaKind.BaseAlt },
             "Mica" => new MicaBackdrop { Kind = MicaKind.Base },
             "Acrylic" => new DesktopAcrylicBackdrop(),
-            _ => new MicaBackdrop { Kind = MicaKind.BaseAlt }
+            _ => null
         };
     }
 
@@ -136,10 +137,13 @@ public sealed partial class MainWindow : Window
 
     private void UpdatePhaseVisibility()
     {
+        var wasMainHidden = MainShellView.Visibility != Visibility.Visible;
         SetupView.Visibility = _engine.Phase is EnginePhase.Starting or EnginePhase.Preparing ? Visibility.Visible : Visibility.Collapsed;
         LoginView.Visibility = _engine.Phase == EnginePhase.Login ? Visibility.Visible : Visibility.Collapsed;
         SigningInPanel.Visibility = _engine.Phase == EnginePhase.SigningIn ? Visibility.Visible : Visibility.Collapsed;
         MainShellView.Visibility = _engine.Phase == EnginePhase.Ready ? Visibility.Visible : Visibility.Collapsed;
+        if (wasMainHidden && MainShellView.Visibility == Visibility.Visible)
+            TelegramMotion.FadeSlideIn(MainShellView, 0f, 8f, 190);
     }
 
     private void ShowDebugRendererWindow()

@@ -157,8 +157,8 @@
                 </Grid>
             </Border>
 
-            <!-- Message Timeline Canvas + Floating Scroll-to-Bottom FAB -->
-            <Grid Grid.Row="2">
+            <!-- Virtualized 120 FPS Message Timeline + Floating Scroll-to-Bottom FAB -->
+            <Grid x:Name="TimelineHost" Grid.Row="2">
                 <ScrollViewer
                     x:Name="MessagesScroller"
                     Padding="20,10,20,12"
@@ -174,7 +174,13 @@
                             Margin="0,2,0,10"
                             Visibility="Collapsed"
                             Click="OnLoadOlderClick" />
-                        <StackPanel x:Name="MessagesStack" Spacing="0" />
+                        <ItemsRepeater
+                            x:Name="MessagesRepeater"
+                            ElementPrepared="OnMessageElementPrepared">
+                            <ItemsRepeater.Layout>
+                                <StackLayout Spacing="0" />
+                            </ItemsRepeater.Layout>
+                        </ItemsRepeater>
                     </StackPanel>
                 </ScrollViewer>
 

@@ -28,7 +28,7 @@ public sealed partial class SettingsDialog : ContentDialog
         _openDebug = openDebug;
 
         ThemeCombo.SelectedIndex = currentTheme switch { ElementTheme.Light => 1, ElementTheme.Dark => 2, _ => 0 };
-        BackdropCombo.SelectedIndex = currentBackdrop switch { "Mica" => 1, "Acrylic" => 2, _ => 0 };
+        BackdropCombo.SelectedIndex = currentBackdrop switch { "MicaAlt" => 1, "Mica" => 2, "Acrylic" => 3, _ => 0 };
 
         NotiToggle.IsOn = engine.NotificationSettings.Enabled;
         SoundToggle.IsOn = engine.NotificationSettings.Sound;

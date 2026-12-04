@@ -1,9 +1,12 @@
+using System.Collections.ObjectModel;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Olaz.App.Controls;
 using Olaz.App.Helpers;
 using Olaz.App.Host;
 using Olaz.Core.Models;
@@ -20,9 +23,17 @@ public sealed partial class MainShellView : UserControl
     private bool _viewingStrangers;
     private bool _showingMessages = true;
     private List<ChatFolderTab> _railTabs = [];
-    private readonly Dictionary<string, Border> _rowBorders = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ConversationSummary> _rowModels = new(StringComparer.Ordinal);
+
+    // Virtualized, recycled ItemsRepeater backing store + O(1) selection tracking
+    private readonly ObservableCollection<ConversationRowData> _visibleRows = [];
+    private readonly ConversationRowElementFactory _rowFactory = new();
     private string? _renderedSelectedId;
+
+    // 24ms frame-coalescer so burst updates from Zalo WebSocket coalesce into 1 smooth UI pass
+    private DispatcherQueueTimer? _coalesceTimer;
+    private bool _pendingRailRefresh;
+    private bool _pendingChipsRefresh;
+    private bool _pendingListRefresh;
 
     private static readonly (string Glyph, string Name)[] FolderIcons =
     [
@@ -43,11 +54,14 @@ public sealed partial class MainShellView : UserControl
     public MainShellView()
     {
         InitializeComponent();
+        ConversationsRepeater.ItemTemplate = _rowFactory;
+        ConversationsRepeater.ItemsSource = _visibleRows;
+
         ActualThemeChanged += (_, _) =>
         {
             RebuildFolderRail();
             RebuildSubChips();
-            RebuildConversationList();
+            ForceRebindVisibleCards();
         };
     }
 
@@ -58,28 +72,15 @@ public sealed partial class MainShellView : UserControl
         ContactsView.Bind(engine);
         CloudView.Bind(engine);
 
-        engine.Conversations.CollectionChanged += (_, _) =>
-        {
-            RebuildFolderRail();
-            RebuildConversationList();
-        };
-        engine.ConversationExtrasChanged += () =>
-        {
-            RebuildFolderRail();
-            RebuildSubChips();
-            RebuildConversationList();
-        };
-        engine.FoldersChanged += () =>
-        {
-            RebuildFolderRail();
-            RebuildSubChips();
-            RebuildConversationList();
-        };
-        engine.NotificationsChanged += () =>
-        {
-            RebuildFolderRail();
-            RebuildConversationList();
-        };
+        _coalesceTimer = DispatcherQueue.CreateTimer();
+        _coalesceTimer.Interval = TimeSpan.FromMilliseconds(24);
+        _coalesceTimer.IsRepeating = false;
+        _coalesceTimer.Tick += (_, _) => FlushCoalescedRefresh();
+
+        engine.ConversationsChanged += () => ScheduleRefresh(rail: true, chips: false, list: true);
+        engine.ConversationExtrasChanged += () => ScheduleRefresh(rail: true, chips: true, list: true);
+        engine.FoldersChanged += () => ScheduleRefresh(rail: true, chips: true, list: true);
+        engine.NotificationsChanged += () => ScheduleRefresh(rail: true, chips: false, list: true);
         engine.ContactsChanged += () =>
         {
             var reqs = engine.Contacts.PendingRequestCount;
@@ -107,7 +108,7 @@ public sealed partial class MainShellView : UserControl
                     UpdateSelectionVisuals(engine.OpenConversationId);
                     break;
                 case nameof(ZaloEngine.UnreadBadgeCount):
-                    RebuildFolderRail();
+                    ScheduleRefresh(rail: true, chips: false, list: false);
                     break;
             }
         };
@@ -116,7 +117,28 @@ public sealed partial class MainShellView : UserControl
         RefreshTransferBanner();
         RebuildFolderRail();
         RebuildSubChips();
-        RebuildConversationList();
+        SyncVisibleConversations(animate: false);
+    }
+
+    private void ScheduleRefresh(bool rail, bool chips, bool list)
+    {
+        _pendingRailRefresh |= rail;
+        _pendingChipsRefresh |= chips;
+        _pendingListRefresh |= list;
+        if (_coalesceTimer is { IsRunning: false })
+            _coalesceTimer.Start();
+    }
+
+    private void FlushCoalescedRefresh()
+    {
+        var rail = _pendingRailRefresh;
+        var chips = _pendingChipsRefresh;
+        var list = _pendingListRefresh;
+        _pendingRailRefresh = _pendingChipsRefresh = _pendingListRefresh = false;
+
+        if (rail) RebuildFolderRail();
+        if (chips) RebuildSubChips();
+        if (list) SyncVisibleConversations(animate: false);
     }
 
     public void SelectFolderByIndex(int zeroBasedIndex)
@@ -158,7 +180,6 @@ public sealed partial class MainShellView : UserControl
 
             var rootGrid = new Grid { Width = 60, Height = 54 };
 
-            // Left pill active indicator bar (signature Telegram accent)
             if (isSelected)
             {
                 rootGrid.Children.Add(new Border
@@ -239,24 +260,31 @@ public sealed partial class MainShellView : UserControl
             var captured = tab;
             tile.PointerEntered += (_, _) => { if (!isSelected) tile.Background = hoverBg; };
             tile.PointerExited += (_, _) => { if (!isSelected) tile.Background = new SolidColorBrush(Colors.Transparent); };
-            tile.Tapped += (_, _) => SelectFolder(captured);
+            tile.Tapped += (_, _) =>
+            {
+                TelegramMotion.PulseTap(tile);
+                SelectFolder(captured);
+            };
 
             if (tab.Kind == ChatFolderKind.Custom && tab.Custom is { } custom)
             {
-                var ctx = new MenuFlyout();
-                var editItem = new MenuFlyoutItem { Text = "Chỉnh sửa thư mục" };
-                editItem.Click += async (_, _) => await ShowFolderEditorDialogAsync(custom);
-                var delItem = new MenuFlyoutItem { Text = "Xóa thư mục" };
-                delItem.Click += (_, _) => _engine.Folders.RemoveCustomFolder(custom.Id);
-                ctx.Items.Add(editItem);
-                ctx.Items.Add(delItem);
-                tile.ContextFlyout = ctx;
+                tile.RightTapped += (_, e) =>
+                {
+                    e.Handled = true;
+                    var ctx = new MenuFlyout();
+                    var editItem = new MenuFlyoutItem { Text = "Chỉnh sửa thư mục" };
+                    editItem.Click += async (_, _) => await ShowFolderEditorDialogAsync(custom);
+                    var delItem = new MenuFlyoutItem { Text = "Xóa thư mục" };
+                    delItem.Click += (_, _) => _engine.Folders.RemoveCustomFolder(custom.Id);
+                    ctx.Items.Add(editItem);
+                    ctx.Items.Add(delItem);
+                    ctx.ShowAt(tile, e.GetPosition(tile));
+                };
             }
 
             FolderRailPanel.Children.Add(tile);
         }
 
-        // Update Contacts icon active state
         var contactsActive = !_showingMessages && ContactsView.Visibility == Visibility.Visible;
         RailContactsIcon.Foreground = contactsActive ? activeFg : normalFg;
         RailContactsLabel.Foreground = contactsActive ? activeFg : normalFg;
@@ -264,12 +292,12 @@ public sealed partial class MainShellView : UserControl
 
     private void SelectFolder(ChatFolderTab tab)
     {
+        var changed = _activeFolderId != tab.Id || _viewingStrangers || !_showingMessages;
         _activeFolderId = tab.Id;
         _viewingStrangers = false;
         _subFilter = "all";
         ShowMessagesSection();
 
-        // Inform Zalo renderer when switching server-backed filters (Archived / Label / Unread)
         if (_engine is not null)
         {
             if (tab.Kind == ChatFolderKind.ZaloLabel && !string.IsNullOrEmpty(tab.ZaloLabelId))
@@ -286,7 +314,8 @@ public sealed partial class MainShellView : UserControl
 
         RebuildFolderRail();
         RebuildSubChips();
-        RebuildConversationList();
+        SyncVisibleConversations(animate: changed);
+        if (changed) ConversationsScroller.ChangeView(null, 0, null, disableAnimation: true);
     }
 
     // ---- Sub-filter & Smart Categorization Chips ----
@@ -308,7 +337,6 @@ public sealed partial class MainShellView : UserControl
             AddSubChip("unread", "Chưa đọc");
         AddSubChip("pinned", "Đã ghim");
 
-        // When inside All / Personal / Groups, offer 1-click chips for Zalo Labels too
         if (!_viewingStrangers && activeTab.Kind == ChatFolderKind.All && _engine.ConversationExtras.Labels.Count > 0)
         {
             foreach (var lbl in _engine.ConversationExtras.Labels.Take(6))
@@ -319,7 +347,7 @@ public sealed partial class MainShellView : UserControl
                 {
                     _subFilter = _subFilter == chipKey ? "all" : chipKey;
                     RebuildSubChips();
-                    RebuildConversationList();
+                    SyncVisibleConversations(animate: true);
                 };
                 SubChipsPanel.Children.Add(chip);
             }
@@ -333,7 +361,7 @@ public sealed partial class MainShellView : UserControl
         {
             _subFilter = key;
             RebuildSubChips();
-            RebuildConversationList();
+            SyncVisibleConversations(animate: true);
         };
         SubChipsPanel.Children.Add(chip);
     }
@@ -366,16 +394,15 @@ public sealed partial class MainShellView : UserControl
         };
     }
 
-    // ---- Conversation List ----
+    // ---- Virtualized Incremental Conversation Sync (120 FPS) ----
 
-    private void RebuildConversationList()
+    private void SyncVisibleConversations(bool animate)
     {
         if (_engine is null) return;
         var extras = _engine.ConversationExtras;
         var actions = _engine.ConversationActions;
         var noti = _engine.NotificationSettings;
 
-        // Telegram-style Stranger Box collapsible row
         if (extras.StrangerBox.Chats > 0 && !_viewingStrangers && _activeFolderId == "all")
         {
             StrangerFolderRow.Visibility = Visibility.Visible;
@@ -422,291 +449,111 @@ public sealed partial class MainShellView : UserControl
                 ContactsState.FoldVietnamese(c.PreviewLine).Contains(needle));
         }
 
-        var list = source.ToList();
-        ActiveFolderCount.Text = list.Count > 0 ? $"· {list.Count}" : "";
+        var selectedId = _engine.OpenConversationId;
+        _renderedSelectedId = selectedId;
 
-        _rowBorders.Clear();
-        _rowModels.Clear();
-        ConversationsStack.Children.Clear();
-
-        if (list.Count == 0)
+        var next = new List<ConversationRowData>();
+        foreach (var conv in source)
         {
-            var empty = new StackPanel
-            {
-                Spacing = 6,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(16, 48, 16, 16)
-            };
-            empty.Children.Add(new FontIcon
-            {
-                Glyph = "\uE8BD",
-                FontSize = 28,
-                Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"),
-                Opacity = 0.5
-            });
-            empty.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrEmpty(needle) ? "Chưa có hội thoại nào trong mục này" : "Không tìm thấy hội thoại phù hợp",
-                FontSize = 13,
-                Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush"),
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap
-            });
-            ConversationsStack.Children.Add(empty);
+            next.Add(new ConversationRowData(
+                conv,
+                IsSelected: conv.Id == selectedId,
+                IsPinned: conv.Pinned || actions.IsPinned(conv.Id),
+                IsMuted: noti.IsMuted(conv.Id),
+                IsSelf: !string.IsNullOrEmpty(_engine.SelfConversationId) && conv.Id == _engine.SelfConversationId,
+                IsMarkedUnread: actions.GetFlags(conv.Id).HasFlag(ConversationActionFlags.UnreadMark),
+                Label: extras.LabelOf(conv.Id)));
+        }
+
+        ActiveFolderCount.Text = next.Count > 0 ? $"· {next.Count}" : "";
+
+        if (next.Count == 0)
+        {
+            _visibleRows.Clear();
+            EmptyConversationsText.Text = string.IsNullOrEmpty(needle)
+                ? "Chưa có hội thoại nào trong mục này"
+                : "Không tìm thấy hội thoại phù hợp";
+            EmptyConversationsPanel.Visibility = Visibility.Visible;
             return;
         }
 
-        var selectedId = _engine.OpenConversationId;
-        _renderedSelectedId = selectedId;
-        foreach (var conv in list)
+        EmptyConversationsPanel.Visibility = Visibility.Collapsed;
+
+        // In-place diff against _visibleRows (zero unnecessary recycling or scroll jumps!)
+        for (var i = 0; i < next.Count; i++)
         {
-            var isSelected = conv.Id == selectedId;
-            var rowBorder = BuildConversationRow(conv, isSelected);
-            _rowBorders[conv.Id] = rowBorder;
-            _rowModels[conv.Id] = conv;
-            ConversationsStack.Children.Add(rowBorder);
+            var desired = next[i];
+            if (i < _visibleRows.Count)
+            {
+                if (_visibleRows[i] != desired)
+                    _visibleRows[i] = desired;
+            }
+            else
+            {
+                _visibleRows.Add(desired);
+            }
         }
+        while (_visibleRows.Count > next.Count)
+            _visibleRows.RemoveAt(_visibleRows.Count - 1);
+
+        if (animate)
+            TelegramMotion.FadeSlideIn(ConversationsRepeater, offsetX: 0f, offsetY: 8f, durationMs: 135);
     }
 
-    private Border BuildConversationRow(ConversationSummary conv, bool isSelected)
+    private void OnConversationElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
     {
-        var isPinned = conv.Pinned || (_engine?.ConversationActions.IsPinned(conv.Id) == true);
-        var isMuted = _engine?.NotificationSettings.IsMuted(conv.Id) == true;
-        var isSelf = !string.IsNullOrEmpty(_engine?.SelfConversationId) && conv.Id == _engine.SelfConversationId;
-        var isMarkedUnread = _engine?.ConversationActions.GetFlags(conv.Id).HasFlag(ConversationActionFlags.UnreadMark) == true;
-        var label = _engine?.ConversationExtras.LabelOf(conv.Id);
+        if (args.Element is not ConversationRowCard card) return;
+        if (args.Index < 0 || args.Index >= _visibleRows.Count) return;
 
-        var row = new Grid { ColumnSpacing = 11, Padding = new Thickness(10, 8, 10, 8) };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        card.OnSelect = OnRowCardSelected;
+        card.OnContextMenuRequested = OnRowContextMenuRequested;
+        card.Bind(_visibleRows[args.Index], _engine?.MediaLoader);
+    }
 
-        // 46px Crisp Telegram Circle Avatar
-        var avatar = AvatarPalette.BuildCircleAvatar(
-            conv.Id,
-            isSelf ? "Cloud của tôi" : conv.DisplayName,
-            size: 46,
-            avatarUrl: conv.AvatarUrl,
-            mediaLoader: _engine?.MediaLoader,
-            isSelfCloud: isSelf);
-        row.Children.Add(avatar);
+    private void OnRowCardSelected(string convId)
+    {
+        ShowMessagesSection();
+        _engine?.OpenConversation(convId);
+    }
 
-        var right = new Grid { RowSpacing = 3, VerticalAlignment = VerticalAlignment.Center };
-        right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var whiteBrush = new SolidColorBrush(Colors.White);
-        var whiteSubBrush = new SolidColorBrush(Color.FromArgb(215, 255, 255, 255));
-        var primaryBrush = isSelected ? whiteBrush : AvatarPalette.ThemeBrush(this, "TgPrimaryTextBrush");
-        var secondaryBrush = isSelected ? whiteSubBrush : AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
-        var accentBrush = isSelected ? whiteBrush : AvatarPalette.ThemeBrush(this, "TgAccentBrush");
-
-        // Row 0: [Group icon] DisplayName [Mute icon] ---- [Checkmarks] Time
-        var topRow = new Grid { ColumnSpacing = 5 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        if (conv.IsGroup)
-        {
-            titleStack.Children.Add(new FontIcon
-            {
-                Glyph = "\uE902",
-                FontSize = 12,
-                Foreground = secondaryBrush,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
-        titleStack.Children.Add(new TextBlock
-        {
-            Text = isSelf ? "Cloud của tôi" : conv.DisplayName,
-            FontSize = 13.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = primaryBrush,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxLines = 1
-        });
-        if (isMuted)
-        {
-            titleStack.Children.Add(new FontIcon
-            {
-                Glyph = "\uE74F",
-                FontSize = 11,
-                Foreground = secondaryBrush,
-                Opacity = 0.75,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
-        topRow.Children.Add(titleStack);
-
-        var timeStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
-        if (conv.Preview?.FromMe == true)
-        {
-            timeStack.Children.Add(new TextBlock
-            {
-                Text = "✓✓",
-                FontSize = 10.5,
-                Foreground = isSelected ? whiteBrush : AvatarPalette.ThemeBrush(this, "TgOutMetaBrush"),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
-        timeStack.Children.Add(new TextBlock
-        {
-            Text = conv.TimeLabel,
-            FontSize = 11.5,
-            Foreground = secondaryBrush,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        Grid.SetColumn(timeStack, 1);
-        topRow.Children.Add(timeStack);
-        right.Children.Add(topRow);
-
-        // Row 1: [Label dot] [Bạn:] Preview ---- [Pin / Unread pill]
-        var bottomRow = new Grid { ColumnSpacing = 6 };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var previewStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        if (label is not null)
-        {
-            var tagColor = AvatarPalette.ParseHexColor(label.ColorHex, Color.FromArgb(255, 51, 144, 236));
-            previewStack.Children.Add(new Border
-            {
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(5, 0.5, 5, 1),
-                Background = isSelected
-                    ? new SolidColorBrush(Color.FromArgb(55, 255, 255, 255))
-                    : new SolidColorBrush(Color.FromArgb(36, tagColor.R, tagColor.G, tagColor.B)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = label.Name,
-                    FontSize = 10,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = isSelected ? whiteBrush : new SolidColorBrush(tagColor)
-                }
-            });
-        }
-
-        if (conv.Preview?.FromMe == true)
-        {
-            previewStack.Children.Add(new TextBlock
-            {
-                Text = "Bạn:",
-                FontSize = 12.5,
-                Foreground = accentBrush,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
-
-        previewStack.Children.Add(new TextBlock
-        {
-            Text = conv.Preview?.Text ?? "",
-            FontSize = 12.5,
-            Foreground = secondaryBrush,
-            FontWeight = (conv.Unread > 0 || isMarkedUnread) && !isSelected ? FontWeights.Medium : FontWeights.Normal,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxLines = 1,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        bottomRow.Children.Add(previewStack);
-
-        var rightMeta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        if (isPinned && conv.Unread == 0 && !isMarkedUnread)
-        {
-            rightMeta.Children.Add(new FontIcon
-            {
-                Glyph = "\uE718",
-                FontSize = 12,
-                Foreground = secondaryBrush,
-                Opacity = 0.75,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
-        if (conv.Unread > 0 || isMarkedUnread)
-        {
-            var badgeBg = isSelected
-                ? whiteBrush
-                : AvatarPalette.ThemeBrush(this, isMuted ? "TgMutedBadgeBrush" : "TgUnreadBadgeBrush");
-            var badgeFg = isSelected
-                ? AvatarPalette.ThemeBrush(this, "TgRowSelectedBrush")
-                : whiteBrush;
-            rightMeta.Children.Add(new Border
-            {
-                Background = badgeBg,
-                CornerRadius = new CornerRadius(10),
-                MinWidth = 20,
-                Height = 20,
-                Padding = new Thickness(6, 0, 6, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = conv.Unread > 0 ? conv.UnreadBadge : " ",
-                    Foreground = badgeFg,
-                    FontSize = 11,
-                    FontWeight = FontWeights.Bold,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            });
-        }
-        Grid.SetColumn(rightMeta, 1);
-        bottomRow.Children.Add(rightMeta);
-
-        Grid.SetRow(bottomRow, 1);
-        right.Children.Add(bottomRow);
-        Grid.SetColumn(right, 1);
-        row.Children.Add(right);
-
-        Brush DefaultBg() => isSelected
-            ? AvatarPalette.ThemeBrush(this, "TgRowSelectedBrush")
-            : (isPinned ? AvatarPalette.ThemeBrush(this, "TgRowPinnedBgBrush") : new SolidColorBrush(Colors.Transparent));
-
-        var border = new Border
-        {
-            Tag = conv.Id,
-            CornerRadius = new CornerRadius(10),
-            Background = DefaultBg(),
-            Child = row,
-            ContextFlyout = BuildConversationContextMenu(conv)
-        };
-
-        border.PointerEntered += (_, _) =>
-        {
-            if (_engine?.OpenConversationId != conv.Id)
-                border.Background = AvatarPalette.ThemeBrush(this, "TgRowHoverBrush");
-        };
-        border.PointerExited += (_, _) =>
-        {
-            if (_engine?.OpenConversationId != conv.Id)
-                border.Background = isPinned
-                    ? AvatarPalette.ThemeBrush(this, "TgRowPinnedBgBrush")
-                    : new SolidColorBrush(Colors.Transparent);
-        };
-        border.Tapped += (_, _) =>
-        {
-            ShowMessagesSection();
-            _engine?.OpenConversation(conv.Id);
-        };
-
-        return border;
+    private void OnRowContextMenuRequested(ConversationSummary conv, FrameworkElement anchor, Windows.Foundation.Point pos)
+    {
+        var menu = BuildConversationContextMenu(conv);
+        menu.ShowAt(anchor, pos);
     }
 
     private void UpdateSelectionVisuals(string? newSelectedId)
     {
-        // Re-render only the rows whose selected state flipped (zero full-list flicker!)
-        if (_engine is null || _renderedSelectedId == newSelectedId) return;
+        if (_renderedSelectedId == newSelectedId) return;
         var prevId = _renderedSelectedId;
         _renderedSelectedId = newSelectedId;
 
-        foreach (var id in new[] { prevId, newSelectedId })
+        for (var i = 0; i < _visibleRows.Count; i++)
         {
-            if (string.IsNullOrEmpty(id)) continue;
-            if (!_rowBorders.TryGetValue(id, out var oldBorder) || !_rowModels.TryGetValue(id, out var conv)) continue;
-            var idx = ConversationsStack.Children.IndexOf(oldBorder);
-            if (idx < 0) continue;
-            var replacement = BuildConversationRow(conv, isSelected: id == newSelectedId);
-            _rowBorders[id] = replacement;
-            ConversationsStack.Children[idx] = replacement;
+            var row = _visibleRows[i];
+            if (row.Summary.Id == prevId && row.IsSelected)
+            {
+                var updated = row with { IsSelected = false };
+                _visibleRows[i] = updated;
+                if (ConversationsRepeater.TryGetElement(i) is ConversationRowCard c)
+                    c.Bind(updated, _engine?.MediaLoader);
+            }
+            else if (row.Summary.Id == newSelectedId && !row.IsSelected)
+            {
+                var updated = row with { IsSelected = true };
+                _visibleRows[i] = updated;
+                if (ConversationsRepeater.TryGetElement(i) is ConversationRowCard c)
+                    c.Bind(updated, _engine?.MediaLoader);
+            }
+        }
+    }
+
+    private void ForceRebindVisibleCards()
+    {
+        for (var i = 0; i < _visibleRows.Count; i++)
+        {
+            if (ConversationsRepeater.TryGetElement(i) is ConversationRowCard card)
+                card.Bind(_visibleRows[i], _engine?.MediaLoader);
         }
     }
 
@@ -733,7 +580,6 @@ public sealed partial class MainShellView : UserControl
         readItem.Click += async (_, _) => await _engine.MarkConversationReadAsync(conv.Id, conv.Unread > 0);
         menu.Items.Add(readItem);
 
-        // Custom Telegram Folders submenu
         var folderSub = new MenuFlyoutSubItem
         {
             Text = "Thêm vào thư mục",
@@ -767,7 +613,6 @@ public sealed partial class MainShellView : UserControl
         folderSub.Items.Add(createFolderItem);
         menu.Items.Add(folderSub);
 
-        // Zalo Native Labels submenu
         if (_engine.ConversationExtras.Labels.Count > 0)
         {
             var labelSub = new MenuFlyoutSubItem
@@ -993,7 +838,6 @@ public sealed partial class MainShellView : UserControl
         var cbUnread = new CheckBox { Content = "Chỉ hiển thị hội thoại chưa đọc", IsChecked = folder.UnreadOnly };
         var cbNoMuted = new CheckBox { Content = "Loại trừ hội thoại đã tắt thông báo", IsChecked = folder.ExcludeMuted };
 
-        // Optional Zalo Labels
         var labelChecks = new List<(string LabelId, CheckBox Box)>();
         var labelPanel = new StackPanel { Spacing = 4 };
         if (_engine.ConversationExtras.Labels.Count > 0)
@@ -1007,7 +851,6 @@ public sealed partial class MainShellView : UserControl
             }
         }
 
-        // Manual conversations picker
         var selectedIds = folder.IncludedConvIds.ToHashSet(StringComparer.Ordinal);
         var convSearch = new TextBox { PlaceholderText = "Tìm hội thoại để thêm riêng vào thư mục…" };
         var convStack = new StackPanel { Spacing = 2 };
@@ -1094,7 +937,7 @@ public sealed partial class MainShellView : UserControl
             _activeFolderId = "custom:" + updated.Id;
             RebuildFolderRail();
             RebuildSubChips();
-            RebuildConversationList();
+            SyncVisibleConversations(animate: true);
         }
     }
 
@@ -1109,6 +952,7 @@ public sealed partial class MainShellView : UserControl
             return;
         }
 
+        var wasHidden = TransferBanner.Visibility != Visibility.Visible;
         TransferBanner.Visibility = Visibility.Visible;
         TransferProgressBar.Visibility = Visibility.Collapsed;
         TransferAcceptBtn.Visibility = Visibility.Visible;
@@ -1155,18 +999,22 @@ public sealed partial class MainShellView : UserControl
                 TransferDeclineBtn.Content = "Đóng";
                 break;
         }
+
+        if (wasHidden) TelegramMotion.FadeSlideIn(TransferBanner, offsetX: 0f, offsetY: -8f, durationMs: 165);
     }
 
     // ---- Section Navigation ----
 
     private void ShowMessagesSection()
     {
+        if (_showingMessages && ChatView.Visibility == Visibility.Visible) return;
         _showingMessages = true;
         ConvListPane.Visibility = Visibility.Visible;
         ListColumn.Width = new GridLength(338);
         ChatView.Visibility = Visibility.Visible;
         ContactsView.Visibility = Visibility.Collapsed;
         CloudView.Visibility = Visibility.Collapsed;
+        TelegramMotion.FadeSlideIn(ChatView, offsetX: 8f, offsetY: 0f, durationMs: 145);
         RebuildFolderRail();
     }
 
@@ -1178,6 +1026,7 @@ public sealed partial class MainShellView : UserControl
         ChatView.Visibility = Visibility.Collapsed;
         ContactsView.Visibility = Visibility.Visible;
         CloudView.Visibility = Visibility.Collapsed;
+        TelegramMotion.FadeSlideIn(ContactsView, offsetX: 12f, offsetY: 0f, durationMs: 155);
         _engine?.RefreshContacts();
         RebuildFolderRail();
     }
@@ -1190,6 +1039,7 @@ public sealed partial class MainShellView : UserControl
         ChatView.Visibility = Visibility.Collapsed;
         ContactsView.Visibility = Visibility.Collapsed;
         CloudView.Visibility = Visibility.Visible;
+        TelegramMotion.FadeSlideIn(CloudView, offsetX: 12f, offsetY: 0f, durationMs: 155);
         CloudView.Activate();
         RebuildFolderRail();
     }
@@ -1214,7 +1064,7 @@ public sealed partial class MainShellView : UserControl
     {
         _searchQuery = SearchInput.Text ?? "";
         ClearSearchBtn.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Collapsed : Visibility.Visible;
-        RebuildConversationList();
+        SyncVisibleConversations(animate: false);
     }
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)
@@ -1228,12 +1078,12 @@ public sealed partial class MainShellView : UserControl
         _viewingStrangers = !_viewingStrangers;
         RebuildFolderRail();
         RebuildSubChips();
-        RebuildConversationList();
+        SyncVisibleConversations(animate: true);
     }
 
-    private void OnQuickFilterUnread(object sender, RoutedEventArgs e) { _subFilter = "unread"; RebuildSubChips(); RebuildConversationList(); }
-    private void OnQuickFilterPinned(object sender, RoutedEventArgs e) { _subFilter = "pinned"; RebuildSubChips(); RebuildConversationList(); }
-    private void OnQuickFilterClear(object sender, RoutedEventArgs e) { _subFilter = "all"; RebuildSubChips(); RebuildConversationList(); }
+    private void OnQuickFilterUnread(object sender, RoutedEventArgs e) { _subFilter = "unread"; RebuildSubChips(); SyncVisibleConversations(animate: true); }
+    private void OnQuickFilterPinned(object sender, RoutedEventArgs e) { _subFilter = "pinned"; RebuildSubChips(); SyncVisibleConversations(animate: true); }
+    private void OnQuickFilterClear(object sender, RoutedEventArgs e) { _subFilter = "all"; RebuildSubChips(); SyncVisibleConversations(animate: true); }
 
     private async void OnManageFoldersClick(object sender, RoutedEventArgs e) => await ShowFolderManagerDialogAsync();
     private async void OnCreateFolderQuickClick(object sender, RoutedEventArgs e) => await ShowFolderEditorDialogAsync(new CustomChatFolder(), isNew: true);

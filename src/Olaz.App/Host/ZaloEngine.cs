@@ -97,9 +97,11 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
     private PinnedList _currentPins = PinnedList.Empty;
     public PinnedList CurrentPins { get => _currentPins; set => SetProperty(ref _currentPins, value); }
 
-    public ObservableCollection<ConversationSummary> Conversations { get; } = [];
-    public ObservableCollection<ChatMessage> CurrentMessages { get; } = [];
-    public ObservableCollection<string> RecentLogs { get; } = [];
+    private List<ConversationSummary> _conversations = [];
+    private List<ChatMessage> _currentMessages = [];
+
+    public IReadOnlyList<ConversationSummary> Conversations => _conversations;
+    public IReadOnlyList<ChatMessage> CurrentMessages => _currentMessages;
 
     public ConversationExtrasState ConversationExtras { get; } = new();
     public ConversationActionsState ConversationActions { get; } = new();
@@ -108,6 +110,8 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
     public NotificationSettingsState NotificationSettings { get; } = new();
     public ChatFolderStore Folders { get; private set; } = new();
 
+    public event Action? ConversationsChanged;
+    public event Action<string, bool>? CurrentMessagesChanged;
     public event Action? ConversationExtrasChanged;
     public event Action? ContactsChanged;
     public event Action? CloudChanged;
@@ -126,11 +130,6 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
         _platformServices = new WindowsPlatformServices(dispatcher);
         _platformServices.OnBadgeUpdated += count => UnreadBadgeCount = count;
         _platformServices.OnInAppToastFallback += (title, body) => ShowToast($"{title}: {body}");
-        EngineLog.Shared.OnLine += line => _dispatcher.TryEnqueue(() =>
-        {
-            RecentLogs.Add(line);
-            while (RecentLogs.Count > 200) RecentLogs.RemoveAt(0);
-        });
     }
 
     /// <summary>
@@ -197,7 +196,14 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
         };
         _mainHost.Bridge.Trace = (key, args) =>
         {
-            if (key.Contains("ZLog") || key.StartsWith("$zelectron.store") || key.StartsWith("$znode.sqliteHost")) return;
+            if (key.Contains("ZLog") ||
+                key.StartsWith("$zelectron.store") ||
+                key.StartsWith("$znode.sqliteHost") ||
+                key.StartsWith("$zFileManager.readLogRange") ||
+                key.StartsWith("$zFileManager.writeLogRange") ||
+                key.StartsWith("$zFileManager.initBinaryLogFile") ||
+                key == "$znode.fs.existsSync" ||
+                key == "ipc:send-metrics") return;
             EngineLog.Shared.Write($"bridge {key}{EngineLog.Shape(args)}");
         };
         _mainHost.Bridge.OnHandlerError = (key, ex) => EngineLog.Shared.Write($"bridge-error {key}: {ex.Message}");
@@ -346,8 +352,10 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
         _messagesByConv.Clear();
         _hasMoreByConv.Clear();
         _pinsByConv.Clear();
-        Conversations.Clear();
-        CurrentMessages.Clear();
+        _conversations = [];
+        _currentMessages = [];
+        ConversationsChanged?.Invoke();
+        CurrentMessagesChanged?.Invoke("", true);
     }
 
     // ---- Network observer (QR long-poll + kickout) ----
@@ -489,8 +497,8 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
             .ThenBy(c => c.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
 
-        Conversations.Clear();
-        foreach (var item in sorted) Conversations.Add(item);
+        _conversations = sorted;
+        ConversationsChanged?.Invoke();
     }
 
     private void MergeChat(Dictionary<string, object?> chat)
@@ -540,17 +548,17 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
 
         if (convId == OpenConversationId)
         {
-            SyncCurrentMessages(convId);
+            SyncCurrentMessages(convId, isSwitch: false);
         }
     }
 
-    private void SyncCurrentMessages(string convId)
+    private void SyncCurrentMessages(string convId, bool isSwitch)
     {
         CurrentChatHasMore = _hasMoreByConv.GetValueOrDefault(convId, false);
         CurrentPins = _pinsByConv.GetValueOrDefault(convId, PinnedList.Empty);
         var list = _messagesByConv.GetValueOrDefault(convId, []);
-        CurrentMessages.Clear();
-        foreach (var m in list) CurrentMessages.Add(m);
+        _currentMessages = [.. list];
+        CurrentMessagesChanged?.Invoke(convId, isSwitch);
     }
 
     private void HandleTyping(Dictionary<string, object?> ty)
@@ -746,9 +754,10 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
 
     public void OpenConversation(string convId)
     {
+        var isSwitch = OpenConversationId != convId;
         OpenConversationId = convId;
         TypingIndicator = null;
-        SyncCurrentMessages(convId);
+        SyncCurrentMessages(convId, isSwitch);
         _ = CallAdapterAsync("__zaloChat", "open", convId);
         _ = CallAdapterAsync("__zaloMsgActions", "watchPins", convId);
         _ = CallAdapterAsync("__zaloChat", "markRead", convId);

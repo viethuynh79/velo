@@ -142,9 +142,23 @@ public static class AvatarPalette
 
         if (!isSelfCloud && !string.IsNullOrEmpty(avatarUrl))
         {
-            var photoEllipse = new Ellipse { Width = size, Height = size, Visibility = Visibility.Collapsed };
-            root.Children.Add(photoEllipse);
-            _ = LoadPhotoIntoEllipseAsync(photoEllipse, avatarUrl, mediaLoader);
+            var decodePx = (int)Math.Ceiling(size * 1.5);
+            var cached = ImageCacheHelper.TryGetCached(avatarUrl, decodePx);
+            if (cached is not null)
+            {
+                root.Children.Add(new Ellipse
+                {
+                    Width = size,
+                    Height = size,
+                    Fill = new ImageBrush { ImageSource = cached, Stretch = Stretch.UniformToFill }
+                });
+            }
+            else
+            {
+                var photoEllipse = new Ellipse { Width = size, Height = size, Visibility = Visibility.Collapsed };
+                root.Children.Add(photoEllipse);
+                _ = LoadPhotoIntoEllipseAsync(photoEllipse, avatarUrl, mediaLoader, decodePx);
+            }
         }
 
         if (showOnlineDot)
@@ -166,9 +180,9 @@ public static class AvatarPalette
         return root;
     }
 
-    private static async Task LoadPhotoIntoEllipseAsync(Ellipse target, string url, MediaLoader? loader)
+    private static async Task LoadPhotoIntoEllipseAsync(Ellipse target, string url, MediaLoader? loader, int decodePx)
     {
-        var src = await ImageCacheHelper.LoadUrlAsync(url, loader);
+        var src = await ImageCacheHelper.LoadUrlAsync(url, loader, decodePx);
         if (src is null) return;
         target.Fill = new ImageBrush { ImageSource = src, Stretch = Stretch.UniformToFill };
         target.Visibility = Visibility.Visible;
