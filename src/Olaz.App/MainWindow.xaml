@@ -5,7 +5,7 @@
     xmlns:views="using:Olaz.App.Views"
     Title="Velo">
 
-    <Grid x:Name="RootGrid" Background="{ThemeResource TgSidebarBgBrush}">
+    <Grid x:Name="RootGrid" Background="{ThemeResource TgSidebarBgBrush}" KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="OnQuickSwitcherShortcut" />
             <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearchShortcut" />

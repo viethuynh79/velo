@@ -103,18 +103,42 @@
             </Border>
         </StackPanel>
 
-        <!-- Virtualized Telegram Contact Rows -->
-        <ScrollViewer x:Name="ListScroller" Grid.Row="2" Padding="14,6,14,20">
-            <ItemsRepeater
-                x:Name="ContactsRepeater"
-                MaxWidth="760"
-                HorizontalAlignment="Left"
-                Width="680"
-                ElementPrepared="OnContactElementPrepared">
-                <ItemsRepeater.Layout>
-                    <StackLayout Spacing="2" />
-                </ItemsRepeater.Layout>
-            </ItemsRepeater>
-        </ScrollViewer>
+        <!-- Virtualized Telegram Contact Rows (ListView + ItemsStackPanel: zero overlap on headers/rows) -->
+        <ListView
+            x:Name="ContactsList"
+            Grid.Row="2"
+            SelectionMode="None"
+            IsItemClickEnabled="False"
+            ShowsScrollingPlaceholders="False"
+            Padding="14,6,14,20"
+            ContainerContentChanging="OnContactContainerChanging">
+            <ListView.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <ItemsStackPanel MaxWidth="760" HorizontalAlignment="Left" Width="680" />
+                </ItemsPanelTemplate>
+            </ListView.ItemsPanel>
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    <Setter Property="Padding" Value="0" />
+                    <Setter Property="Margin" Value="0,1" />
+                    <Setter Property="MinHeight" Value="0" />
+                    <Setter Property="UseSystemFocusVisuals" Value="False" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="ListViewItem">
+                                <ContentPresenter
+                                    Content="{TemplateBinding Content}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ItemContainerTransitions>
+                <TransitionCollection />
+            </ListView.ItemContainerTransitions>
+        </ListView>
     </Grid>
 </UserControl>

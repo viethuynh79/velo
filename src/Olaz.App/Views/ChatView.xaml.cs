@@ -29,28 +29,12 @@ public sealed partial class ChatView : UserControl
         bool IsLastInGroup,
         bool IsDark);
 
-    private sealed class TimelineElementFactory : IElementFactory
-    {
-        private readonly Stack<Grid> _pool = new();
-        public UIElement GetElement(ElementFactoryGetArgs args) =>
-            _pool.Count > 0 ? _pool.Pop() : new Grid();
-        public void RecycleElement(ElementFactoryRecycleArgs args)
-        {
-            if (args.Element is Grid slot)
-            {
-                slot.Children.Clear();
-                slot.Tag = null;
-                _pool.Push(slot);
-            }
-        }
-    }
-
     private ZaloEngine? _engine;
     private Window? _hostWindow;
     private ChatMessage? _replyingTo;
     private readonly List<MessageMention> _pendingMentions = [];
     private ObservableCollection<TimelineEntry> _timeline = [];
-    private readonly TimelineElementFactory _timelineFactory = new();
+    private ScrollViewer? _timelineScroller;
     private FrameThrottler? _scrollFabThrottler;
     private string _sharedKind = "images";
     private string? _lastRenderedConvId;
@@ -58,7 +42,7 @@ public sealed partial class ChatView : UserControl
     private string _baseSubtitle = "";
     private bool _fabShown;
     private string? _animateNewMessageKey;
-    private double _bubbleMaxWidth = 520;
+    private double _bubbleMaxWidth = 500;
 
     private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
     private static readonly SolidColorBrush WhiteBrush = new(Colors.White);
@@ -77,8 +61,7 @@ public sealed partial class ChatView : UserControl
     public ChatView()
     {
         InitializeComponent();
-        MessagesRepeater.ItemTemplate = _timelineFactory;
-        MessagesRepeater.ItemsSource = _timeline;
+        MessagesList.ItemsSource = _timeline;
 
         ActualThemeChanged += (_, _) =>
         {
@@ -86,6 +69,33 @@ public sealed partial class ChatView : UserControl
             if (!string.IsNullOrEmpty(_engine?.OpenConversationId))
                 SyncTimeline(forceScrollBottom: false, animateConversationSwitch: false);
         };
+    }
+
+    private void OnMessagesListLoaded(object sender, RoutedEventArgs e)
+    {
+        AttachTimelineScroller();
+    }
+
+    private ScrollViewer? AttachTimelineScroller()
+    {
+        if (_timelineScroller is not null) return _timelineScroller;
+        _timelineScroller = FindDescendant<ScrollViewer>(MessagesList);
+        if (_timelineScroller is not null)
+            _timelineScroller.ViewChanged += OnMessagesViewChanged;
+        return _timelineScroller;
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var nested = FindDescendant<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
     }
 
     public void ApplyResponsiveWidth(double windowWidth)
@@ -140,7 +150,8 @@ public sealed partial class ChatView : UserControl
             }
             if (convId != engine.OpenConversationId) return;
 
-            var wasNearBottom = (MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset) < 160;
+            var scroller = AttachTimelineScroller();
+            var wasNearBottom = scroller is null || (scroller.ScrollableHeight - scroller.VerticalOffset) < 160;
             var newArrival = !isSwitch && _lastRenderedConvId == convId && engine.CurrentMessages.Count > _lastRenderedCount;
             if (newArrival && engine.CurrentMessages.Count > 0)
                 _animateNewMessageKey = "m:" + engine.CurrentMessages[^1].Id;
@@ -321,7 +332,7 @@ public sealed partial class ChatView : UserControl
         {
             // Single atomic ItemsSource swap = 1 layout pass instead of N+1 CollectionChanged notifications!
             _timeline = new ObservableCollection<TimelineEntry>(next);
-            MessagesRepeater.ItemsSource = _timeline;
+            MessagesList.ItemsSource = _timeline;
         }
         else
         {
@@ -346,29 +357,41 @@ public sealed partial class ChatView : UserControl
         UiPerfMonitor.RecordTimelineSync(perfStart, next.Count);
 
         if (animateConversationSwitch)
-            TelegramMotion.FadeSlideIn(TimelineHost, offsetX: 12f, offsetY: 0f, durationMs: 160);
+            TelegramMotion.FadeSlideIn(TimelineHost, offsetX: 10f, offsetY: 0f, durationMs: 155);
 
-        if (forceScrollBottom)
+        if (forceScrollBottom && _timeline.Count > 0)
         {
+            var lastItem = _timeline[^1];
             DispatcherQueue.TryEnqueue(() =>
             {
-                MessagesScroller.UpdateLayout();
-                MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: switchingConv);
+                MessagesList.ScrollIntoView(lastItem, ScrollIntoViewAlignment.Leading);
+                var scroller = AttachTimelineScroller();
+                if (scroller is not null)
+                {
+                    scroller.UpdateLayout();
+                    scroller.ChangeView(null, scroller.ScrollableHeight, null, disableAnimation: switchingConv);
+                }
                 HideFab();
             });
         }
     }
 
-    private void OnMessageElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    private void OnMessageContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.Element is not Grid slot) return;
-        if (args.Index < 0 || args.Index >= _timeline.Count) return;
+        args.Handled = true;
+        if (args.ItemContainer is not ListViewItem container) return;
 
-        var entry = _timeline[args.Index];
-        if (ReferenceEquals(slot.Tag, entry) && slot.Children.Count > 0) return;
+        if (args.InRecycleQueue)
+        {
+            container.Content = null;
+            container.Tag = null;
+            return;
+        }
 
-        slot.Tag = entry;
-        slot.Children.Clear();
+        if (args.Item is not TimelineEntry entry) return;
+        if (ReferenceEquals(container.Tag, entry) && container.Content is not null) return;
+
+        container.Tag = entry;
 
         FrameworkElement built;
         if (entry.DateDivider is { } day)
@@ -380,7 +403,7 @@ public sealed partial class ChatView : UserControl
         else
             return;
 
-        slot.Children.Add(built);
+        container.Content = built;
 
         // Directional Telegram pop-in animation for newly arriving / sent messages!
         if (_animateNewMessageKey == entry.Key)
@@ -799,19 +822,51 @@ public sealed partial class ChatView : UserControl
                 var stack = new StackPanel { Spacing = 6 };
                 var isSt = msg.KindType == MessageKindType.Sticker;
                 var decodePx = isSt ? 180 : 420;
+
+                // Reserve exact box dimensions BEFORE async decode so timeline layout never jumps or overlaps!
+                double boxW, boxH;
+                if (isSt)
+                {
+                    boxW = 144;
+                    boxH = 144;
+                }
+                else
+                {
+                    const double maxDim = 320;
+                    if (msg.Width > 0 && msg.Height > 0)
+                    {
+                        var ratio = Math.Min(maxDim / msg.Width, maxDim / msg.Height);
+                        ratio = Math.Min(1.0, ratio);
+                        boxW = Math.Clamp(Math.Round(msg.Width * ratio), 140, maxDim);
+                        boxH = Math.Clamp(Math.Round(msg.Height * ratio), 110, maxDim);
+                    }
+                    else
+                    {
+                        boxW = 240;
+                        boxH = 180;
+                    }
+                }
+
                 var img = new Image
                 {
-                    MaxWidth = isSt ? 148 : 340,
-                    MaxHeight = isSt ? 148 : 340,
-                    Stretch = Stretch.Uniform
+                    Width = boxW,
+                    Height = boxH,
+                    Stretch = isSt ? Stretch.Uniform : Stretch.UniformToFill
                 };
                 var url = msg.MediaUrl ?? msg.ThumbnailUrl;
                 var cached = ImageCacheHelper.TryGetCached(url, decodePx);
                 if (cached is not null) img.Source = cached;
                 else _ = LoadMessageImageAsync(img, msg, url, decodePx: decodePx);
 
-                var mediaGrid = new Grid();
-                mediaGrid.Children.Add(new Border { CornerRadius = new CornerRadius(11), Child = img });
+                var mediaGrid = new Grid { Width = boxW, Height = boxH };
+                mediaGrid.Children.Add(new Border
+                {
+                    Width = boxW,
+                    Height = boxH,
+                    CornerRadius = new CornerRadius(11),
+                    Background = isSt ? TransparentBrush : AvatarPalette.ThemeBrush(this, "TgSearchBgBrush"),
+                    Child = img
+                });
 
                 if (overlayMeta && !isSt)
                 {
@@ -848,13 +903,20 @@ public sealed partial class ChatView : UserControl
             case MessageKindType.Video:
             {
                 var url = msg.ThumbnailUrl ?? msg.MediaUrl;
-                var img = new Image { MaxWidth = 320, MaxHeight = 240, Stretch = Stretch.Uniform };
+                var img = new Image { Width = 300, Height = 190, Stretch = Stretch.UniformToFill };
                 var cached = ImageCacheHelper.TryGetCached(url, 380);
                 if (cached is not null) img.Source = cached;
                 else _ = LoadMessageImageAsync(img, msg, url, kind: "videoThumb", decodePx: 380);
 
-                var overlay = new Grid();
-                overlay.Children.Add(new Border { CornerRadius = new CornerRadius(11), Child = img });
+                var overlay = new Grid { Width = 300, Height = 190 };
+                overlay.Children.Add(new Border
+                {
+                    Width = 300,
+                    Height = 190,
+                    CornerRadius = new CornerRadius(11),
+                    Background = AvatarPalette.ThemeBrush(this, "TgSearchBgBrush"),
+                    Child = img
+                });
                 overlay.Children.Add(new Border
                 {
                     Width = 48,
@@ -1180,7 +1242,9 @@ public sealed partial class ChatView : UserControl
 
     private void UpdateFabFromScroll()
     {
-        var distFromBottom = MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset;
+        var scroller = AttachTimelineScroller();
+        if (scroller is null) return;
+        var distFromBottom = scroller.ScrollableHeight - scroller.VerticalOffset;
         if (distFromBottom > 180) ShowFab();
         else HideFab();
     }
@@ -1202,7 +1266,10 @@ public sealed partial class ChatView : UserControl
     private void OnScrollBottomClick(object sender, RoutedEventArgs e)
     {
         TelegramMotion.PulseTap(ScrollBottomFab);
-        MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: false);
+        if (_timeline.Count > 0)
+            MessagesList.ScrollIntoView(_timeline[^1], ScrollIntoViewAlignment.Leading);
+        var scroller = AttachTimelineScroller();
+        scroller?.ChangeView(null, scroller.ScrollableHeight, null, disableAnimation: false);
     }
 
     // ---- Composer ----

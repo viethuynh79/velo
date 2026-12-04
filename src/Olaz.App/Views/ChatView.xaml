@@ -157,32 +157,64 @@
                 </Grid>
             </Border>
 
-            <!-- Virtualized 120 FPS Message Timeline + Floating Scroll-to-Bottom FAB -->
+            <!-- Virtualized 120 FPS Telegram Message Timeline (ItemsStackPanel: zero overlap on variable-height bubbles) -->
             <Grid x:Name="TimelineHost" Grid.Row="2">
-                <ScrollViewer
-                    x:Name="MessagesScroller"
+                <ListView
+                    x:Name="MessagesList"
+                    SelectionMode="None"
+                    IsItemClickEnabled="False"
+                    ShowsScrollingPlaceholders="False"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                     Padding="20,10,20,12"
-                    VerticalScrollBarVisibility="Auto"
-                    HorizontalScrollBarVisibility="Disabled"
-                    ViewChanged="OnMessagesViewChanged">
-                    <StackPanel Spacing="4" MaxWidth="920">
-                        <Button
-                            x:Name="LoadOlderBtn"
-                            Content="Tải tin nhắn cũ hơn"
-                            Style="{StaticResource TgChipButtonStyle}"
-                            HorizontalAlignment="Center"
-                            Margin="0,2,0,10"
-                            Visibility="Collapsed"
-                            Click="OnLoadOlderClick" />
-                        <ItemsRepeater
-                            x:Name="MessagesRepeater"
-                            ElementPrepared="OnMessageElementPrepared">
-                            <ItemsRepeater.Layout>
-                                <StackLayout Spacing="0" />
-                            </ItemsRepeater.Layout>
-                        </ItemsRepeater>
-                    </StackPanel>
-                </ScrollViewer>
+                    Loaded="OnMessagesListLoaded"
+                    ContainerContentChanging="OnMessageContainerChanging">
+                    <ListView.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <ItemsStackPanel
+                                ItemsUpdatingScrollMode="KeepLastItemInView"
+                                VerticalAlignment="Bottom"
+                                MaxWidth="920" />
+                        </ItemsPanelTemplate>
+                    </ListView.ItemsPanel>
+                    <ListView.Header>
+                        <Grid MaxWidth="920">
+                            <Button
+                                x:Name="LoadOlderBtn"
+                                Content="Tải tin nhắn cũ hơn"
+                                Style="{StaticResource TgChipButtonStyle}"
+                                HorizontalAlignment="Center"
+                                Margin="0,2,0,10"
+                                Visibility="Collapsed"
+                                Click="OnLoadOlderClick" />
+                        </Grid>
+                    </ListView.Header>
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="Margin" Value="0" />
+                            <Setter Property="MinHeight" Value="0" />
+                            <Setter Property="MinWidth" Value="0" />
+                            <Setter Property="UseSystemFocusVisuals" Value="False" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListViewItem">
+                                        <ContentPresenter
+                                            Content="{TemplateBinding Content}"
+                                            ContentTransitions="{TemplateBinding ContentTransitions}"
+                                            HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                            VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemContainerTransitions>
+                        <TransitionCollection />
+                    </ListView.ItemContainerTransitions>
+                </ListView>
 
                 <!-- Floating Telegram Scroll-to-Bottom Button -->
                 <Button

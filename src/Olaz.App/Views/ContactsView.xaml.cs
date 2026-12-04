@@ -22,29 +22,16 @@ public sealed partial class ContactsView : UserControl
         string? AvatarUrl,
         bool Online);
 
-    private sealed class ContactElementFactory : IElementFactory
-    {
-        private readonly Stack<Grid> _pool = new();
-        public UIElement GetElement(ElementFactoryGetArgs args) =>
-            _pool.Count > 0 ? _pool.Pop() : new Grid();
-        public void RecycleElement(ElementFactoryRecycleArgs args)
-        {
-            if (args.Element is Grid g) { g.Children.Clear(); g.Tag = null; _pool.Push(g); }
-        }
-    }
-
     private ZaloEngine? _engine;
     private string _query = "";
     private string _activeTab = "friends"; // friends | groups | requests | find
     private readonly ObservableCollection<ContactEntry> _entries = [];
-    private readonly ContactElementFactory _factory = new();
     private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
 
     public ContactsView()
     {
         InitializeComponent();
-        ContactsRepeater.ItemTemplate = _factory;
-        ContactsRepeater.ItemsSource = _entries;
+        ContactsList.ItemsSource = _entries;
         ActualThemeChanged += (_, _) => Rebuild();
     }
 
@@ -82,7 +69,7 @@ public sealed partial class ContactsView : UserControl
             {
                 _activeTab = k;
                 Rebuild();
-                TelegramMotion.FadeSlideIn(ListScroller, 0f, 6f, 130);
+                TelegramMotion.FadeSlideIn(ContactsList, 0f, 6f, 130);
             };
             TabsPanel.Children.Add(btn);
         }
@@ -96,7 +83,7 @@ public sealed partial class ContactsView : UserControl
 
         var isFind = _activeTab == "find";
         FindPhonePanel.Visibility = isFind ? Visibility.Visible : Visibility.Collapsed;
-        ListScroller.Visibility = isFind ? Visibility.Collapsed : Visibility.Visible;
+        ContactsList.Visibility = isFind ? Visibility.Collapsed : Visibility.Visible;
         FilterBarHost.Visibility = isFind || _activeTab == "requests" ? Visibility.Collapsed : Visibility.Visible;
 
         if (isFind)
@@ -180,17 +167,20 @@ public sealed partial class ContactsView : UserControl
             _entries.RemoveAt(_entries.Count - 1);
     }
 
-    private void OnContactElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    private void OnContactContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.Element is not Grid slot) return;
-        if (args.Index < 0 || args.Index >= _entries.Count) return;
+        args.Handled = true;
+        if (args.ItemContainer is not ListViewItem container) return;
+        if (args.InRecycleQueue)
+        {
+            container.Content = null;
+            container.Tag = null;
+            return;
+        }
+        if (args.Item is not ContactEntry entry) return;
+        if (ReferenceEquals(container.Tag, entry) && container.Content is not null) return;
 
-        var entry = _entries[args.Index];
-        if (ReferenceEquals(slot.Tag, entry) && slot.Children.Count > 0) return;
-
-        slot.Tag = entry;
-        slot.Children.Clear();
-
+        container.Tag = entry;
         FrameworkElement visual = entry.Kind switch
         {
             ContactEntryKind.Header => new TextBlock
@@ -213,7 +203,7 @@ public sealed partial class ContactsView : UserControl
             ContactEntryKind.RequestSent => BuildRequestRow(entry, isReceived: false),
             _ => new Border()
         };
-        slot.Children.Add(visual);
+        container.Content = visual;
     }
 
     private FrameworkElement BuildContactRow(ContactEntry entry)
