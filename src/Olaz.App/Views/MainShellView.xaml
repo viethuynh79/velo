@@ -1,0 +1,344 @@
+<UserControl
+    x:Class="Olaz.App.Views.MainShellView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:views="using:Olaz.App.Views">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="72" />
+            <ColumnDefinition x:Name="ListColumn" Width="338" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Column 0: Iconic Telegram Desktop Folder Rail -->
+        <Grid Grid.Column="0" Background="{ThemeResource TgRailBgBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Top Hamburger Menu Button (Telegram Drawer Flyout) -->
+            <Button
+                x:Name="MenuBtn"
+                Grid.Row="0"
+                Style="{StaticResource TgRailButtonStyle}"
+                Height="48"
+                Margin="0,6,0,4"
+                HorizontalAlignment="Center"
+                ToolTipService.ToolTip="Menu chính">
+                <FontIcon Glyph="&#xE700;" FontSize="18" Foreground="#D4E2F0" />
+                <Button.Flyout>
+                    <MenuFlyout x:Name="MainMenuFlyout" Placement="RightEdgeAlignedTop">
+                        <MenuFlyoutItem x:Name="MenuProfileItem" Text="Tài khoản Zalo" IsEnabled="False">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77B;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem x:Name="MenuContactsItem" Text="Danh bạ" Click="OnNavContacts">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE716;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="Cloud của tôi (Tin nhắn đã lưu)" Click="OnOpenMyCloud">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8A4;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="zCloud &amp; Dung lượng" Click="OnNavCloud">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE753;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="Quản lý thư mục trò chuyện…" Click="OnManageFoldersClick">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B7;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="Đồng bộ tin nhắn từ điện thoại" Click="OnSyncPhoneClick">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE895;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="Chuyển nhanh hội thoại (Ctrl+K)" Click="OnQuickSwitchClick">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE721;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem x:Name="MenuThemeItem" Text="Chuyển chế độ Tối / Sáng" Click="OnToggleThemeClick">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE708;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="Cài đặt" Click="OnSettingsClick">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE713;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                    </MenuFlyout>
+                </Button.Flyout>
+            </Button>
+
+            <!-- Scrollable Chat Folders Rail -->
+            <ScrollViewer
+                Grid.Row="1"
+                VerticalScrollBarVisibility="Hidden"
+                HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="FolderRailPanel" Spacing="4" Padding="6,4,6,8" HorizontalAlignment="Center" />
+            </ScrollViewer>
+
+            <!-- Bottom Utility Actions on Rail -->
+            <StackPanel Grid.Row="2" Spacing="2" Padding="6,6,6,10" HorizontalAlignment="Center">
+                <Border Height="1" Width="36" Background="#22FFFFFF" Margin="0,0,0,6" />
+
+                <Button
+                    Style="{StaticResource TgRailButtonStyle}"
+                    Height="46"
+                    ToolTipService.ToolTip="Tạo / Chỉnh sửa thư mục trò chuyện"
+                    Click="OnManageFoldersClick">
+                    <StackPanel Spacing="2" HorizontalAlignment="Center">
+                        <FontIcon Glyph="&#xE8F4;" FontSize="16" Foreground="{ThemeResource TgRailFgBrush}" HorizontalAlignment="Center" />
+                        <TextBlock Text="Thư mục" FontSize="10" Foreground="{ThemeResource TgRailFgBrush}" HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button
+                    x:Name="RailContactsBtn"
+                    Style="{StaticResource TgRailButtonStyle}"
+                    Height="46"
+                    ToolTipService.ToolTip="Danh bạ"
+                    Click="OnNavContacts">
+                    <Grid>
+                        <StackPanel Spacing="2" HorizontalAlignment="Center">
+                            <FontIcon x:Name="RailContactsIcon" Glyph="&#xE716;" FontSize="16" Foreground="{ThemeResource TgRailFgBrush}" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="RailContactsLabel" Text="Danh bạ" FontSize="10" Foreground="{ThemeResource TgRailFgBrush}" HorizontalAlignment="Center" />
+                        </StackPanel>
+                        <Border
+                            x:Name="NavReqPill"
+                            Visibility="Collapsed"
+                            Background="{StaticResource TgDangerBrush}"
+                            CornerRadius="8"
+                            Padding="4,0"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Margin="0,-2,2,0">
+                            <TextBlock x:Name="NavReqText" Foreground="White" FontSize="9.5" FontWeight="Bold" />
+                        </Border>
+                    </Grid>
+                </Button>
+
+                <Button
+                    Style="{StaticResource TgRailButtonStyle}"
+                    Height="40"
+                    ToolTipService.ToolTip="Cài đặt"
+                    Click="OnSettingsClick">
+                    <FontIcon Glyph="&#xE713;" FontSize="16" Foreground="{ThemeResource TgRailFgBrush}" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Column 1: Sleek Telegram Conversation List Pane -->
+        <Grid
+            x:Name="ConvListPane"
+            Grid.Column="1"
+            Background="{ThemeResource TgSidebarBgBrush}"
+            BorderBrush="{ThemeResource TgDividerBrush}"
+            BorderThickness="0,0,1,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="54" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Search Pill Header (54px, aligned with Chat Header) -->
+            <Grid Grid.Row="0" Padding="12,9,10,9" ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Border
+                    Background="{ThemeResource TgSearchBgBrush}"
+                    CornerRadius="18"
+                    Padding="12,0,6,0"
+                    Height="36">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon
+                            Glyph="&#xE721;"
+                            FontSize="13.5"
+                            Foreground="{ThemeResource TgSecondaryTextBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBox
+                            x:Name="SearchInput"
+                            Grid.Column="1"
+                            PlaceholderText="Tìm kiếm"
+                            FontSize="13.5"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="0,7,0,0"
+                            VerticalAlignment="Center"
+                            TextChanged="OnSearchTextChanged">
+                            <TextBox.Resources>
+                                <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                            </TextBox.Resources>
+                        </TextBox>
+                        <Button
+                            x:Name="ClearSearchBtn"
+                            Grid.Column="2"
+                            Visibility="Collapsed"
+                            Style="{StaticResource TgGhostIconButtonStyle}"
+                            Width="26"
+                            Height="26"
+                            ToolTipService.ToolTip="Xóa tìm kiếm"
+                            Click="OnClearSearchClick">
+                            <FontIcon Glyph="&#xE711;" FontSize="10" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Quick Add / Manage Folder or Create Group -->
+                <Button
+                    Grid.Column="1"
+                    Style="{StaticResource TgGhostIconButtonStyle}"
+                    ToolTipService.ToolTip="Lọc nhanh &amp; phân loại">
+                    <FontIcon Glyph="&#xE71C;" FontSize="14" />
+                    <Button.Flyout>
+                        <MenuFlyout x:Name="QuickSortFlyout">
+                            <MenuFlyoutItem Text="Tạo thư mục trò chuyện mới…" Click="OnCreateFolderQuickClick">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F4;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Quản lý thư mục…" Click="OnManageFoldersClick">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE70F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="Chỉ hiển thị hội thoại chưa đọc" Click="OnQuickFilterUnread" />
+                            <MenuFlyoutItem Text="Chỉ hiển thị hội thoại đã ghim" Click="OnQuickFilterPinned" />
+                            <MenuFlyoutItem Text="Hiển thị tất cả trong thư mục" Click="OnQuickFilterClear" />
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+            </Grid>
+
+            <!-- Compact Active Folder Title + Smart Quick Chips -->
+            <StackPanel Grid.Row="1" Spacing="6" Padding="12,0,12,8">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock
+                            x:Name="ActiveFolderTitle"
+                            Text="Tất cả"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource TgPrimaryTextBrush}" />
+                        <TextBlock
+                            x:Name="ActiveFolderCount"
+                            FontSize="11.5"
+                            Foreground="{ThemeResource TgSecondaryTextBrush}"
+                            VerticalAlignment="Center" />
+                    </StackPanel>
+                    <Button
+                        x:Name="EditCurrentFolderBtn"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Right"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6,2"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource TgAccentBrush}"
+                        Content="Sửa thư mục"
+                        Click="OnEditActiveFolderClick" />
+                </Grid>
+
+                <!-- Horizontal Scrollable Sub-Filter & Label Chips -->
+                <ScrollViewer
+                    x:Name="SubChipsScroller"
+                    HorizontalScrollBarVisibility="Hidden"
+                    VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="SubChipsPanel" Orientation="Horizontal" Spacing="6" />
+                </ScrollViewer>
+            </StackPanel>
+
+            <!-- Compact Phone -> PC Message Transfer Banner -->
+            <Border
+                x:Name="TransferBanner"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Margin="10,0,10,8"
+                Padding="12,10"
+                CornerRadius="10"
+                Background="{ThemeResource TgAccentSoftBrush}">
+                <StackPanel Spacing="6">
+                    <Grid>
+                        <TextBlock
+                            x:Name="TransferTitle"
+                            FontWeight="SemiBold"
+                            FontSize="12.5"
+                            Foreground="{ThemeResource TgPrimaryTextBrush}"
+                            TextWrapping="Wrap" />
+                    </Grid>
+                    <TextBlock
+                        x:Name="TransferDetail"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource TgSecondaryTextBrush}"
+                        TextWrapping="Wrap" />
+                    <ProgressBar x:Name="TransferProgressBar" Visibility="Collapsed" Maximum="100" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2,0,0">
+                        <Button
+                            x:Name="TransferAcceptBtn"
+                            Content="Đồng bộ ngay"
+                            Style="{StaticResource AccentButtonStyle}"
+                            FontSize="11.5"
+                            Padding="10,4"
+                            CornerRadius="8"
+                            Click="OnTransferAccept" />
+                        <Button
+                            x:Name="TransferDeclineBtn"
+                            Content="Để sau"
+                            FontSize="11.5"
+                            Padding="10,4"
+                            CornerRadius="8"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Click="OnTransferDecline" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Telegram-style Collapsible Stranger / Archived Row -->
+            <Border
+                x:Name="StrangerFolderRow"
+                Grid.Row="3"
+                Visibility="Collapsed"
+                Margin="8,0,8,4"
+                Padding="10,8"
+                CornerRadius="10"
+                Background="{ThemeResource TgSearchBgBrush}"
+                Tapped="OnToggleStrangerFolder">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border Width="34" Height="34" CornerRadius="17" Background="{ThemeResource TgMutedBadgeBrush}">
+                        <FontIcon x:Name="StrangerFolderIcon" Glyph="&#xE7B8;" FontSize="15" Foreground="White" />
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                        <TextBlock x:Name="StrangerFolderText" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TgPrimaryTextBrush}" />
+                        <TextBlock x:Name="StrangerFolderSub" FontSize="11.5" Foreground="{ThemeResource TgSecondaryTextBrush}" />
+                    </StackPanel>
+                    <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12" Foreground="{ThemeResource TgSecondaryTextBrush}" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Smooth Virtualized/Compact Telegram Conversations Scroll List -->
+            <ScrollViewer
+                x:Name="ConversationsScroller"
+                Grid.Row="4"
+                VerticalScrollBarVisibility="Auto"
+                HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="ConversationsStack" Spacing="1" Padding="6,2,6,14" />
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Column 2: Main Detail Workspace -->
+        <Grid Grid.Column="2" Background="{ThemeResource TgChatCanvasBrush}">
+            <views:ChatView x:Name="ChatView" />
+            <views:ContactsView x:Name="ContactsView" Visibility="Collapsed" />
+            <views:CloudView x:Name="CloudView" Visibility="Collapsed" />
+        </Grid>
+    </Grid>
+</UserControl>

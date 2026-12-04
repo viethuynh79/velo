@@ -1,0 +1,1373 @@
+using Microsoft.UI;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Olaz.App.Helpers;
+using Olaz.App.Host;
+using Olaz.Core.Models;
+using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Core;
+using WinRT.Interop;
+
+namespace Olaz.App.Views;
+
+public sealed partial class ChatView : UserControl
+{
+    private ZaloEngine? _engine;
+    private Window? _hostWindow;
+    private ChatMessage? _replyingTo;
+    private readonly List<MessageMention> _pendingMentions = [];
+    private string _sharedKind = "images";
+    private string? _lastRenderedConvId;
+    private int _lastRenderedCount;
+    private string _baseSubtitle = "";
+
+    private static readonly (string Emoji, string Label)[] QuickReactions =
+    [
+        ("❤️", "Yêu thích"),
+        ("👍", "Thích"),
+        ("😆", "Haha"),
+        ("😮", "Ngạc nhiên"),
+        ("😢", "Buồn"),
+        ("😡", "Phẫn nộ")
+    ];
+
+    public ChatView()
+    {
+        InitializeComponent();
+        ActualThemeChanged += (_, _) =>
+        {
+            RebuildSharedTabs();
+            if (!string.IsNullOrEmpty(_engine?.OpenConversationId))
+                RebuildMessages(forceScrollBottom: false);
+        };
+    }
+
+    public void Bind(ZaloEngine engine, Window hostWindow)
+    {
+        _engine = engine;
+        _hostWindow = hostWindow;
+
+        engine.ConversationExtrasChanged += RefreshHeaderLabel;
+        engine.NotificationsChanged += RefreshHeaderMuteIcon;
+
+        engine.PropertyChanged += (_, e) =>
+        {
+            switch (e.PropertyName)
+            {
+                case nameof(ZaloEngine.OpenConversationId):
+                    _replyingTo = null;
+                    _pendingMentions.Clear();
+                    UpdateReplyBanner();
+                    RefreshHeader();
+                    RebuildMessages(forceScrollBottom: true);
+                    if (InspectorPane.Visibility == Visibility.Visible) _ = LoadSharedMediaAsync();
+                    break;
+                case nameof(ZaloEngine.TypingIndicator):
+                    UpdateTypingSubtitle();
+                    break;
+                case nameof(ZaloEngine.CurrentChatHasMore):
+                    LoadOlderBtn.Visibility = engine.CurrentChatHasMore ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case nameof(ZaloEngine.CurrentPins):
+                    RefreshPinsBar();
+                    break;
+            }
+        };
+
+        engine.CurrentMessages.CollectionChanged += (_, _) =>
+        {
+            var scrollBottom = _lastRenderedConvId != engine.OpenConversationId || engine.CurrentMessages.Count > _lastRenderedCount;
+            RebuildMessages(scrollBottom);
+        };
+
+        RebuildSharedTabs();
+        UpdateSendButtonAccent();
+    }
+
+    private void RefreshHeader()
+    {
+        if (_engine is null) return;
+        var id = _engine.OpenConversationId;
+        if (string.IsNullOrEmpty(id))
+        {
+            EmptyStatePanel.Visibility = Visibility.Visible;
+            ActiveChatGrid.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
+        ActiveChatGrid.Visibility = Visibility.Visible;
+
+        var conv = _engine.Conversations.FirstOrDefault(c => c.Id == id);
+        var isSelf = !string.IsNullOrEmpty(_engine.SelfConversationId) && id == _engine.SelfConversationId;
+        var title = isSelf ? "Cloud của tôi" : (conv?.DisplayName ?? "Cuộc trò chuyện");
+        _baseSubtitle = isSelf
+            ? "Tin nhắn đã lưu & tệp cá nhân"
+            : (conv is { IsGroup: true } ? $"{conv.Members} thành viên" : "Trò chuyện cá nhân");
+
+        HeaderTitle.Text = title;
+        InspectorTitle.Text = title;
+        InspectorSub.Text = _baseSubtitle;
+        UpdateTypingSubtitle();
+
+        HeaderAvatarHost.Children.Clear();
+        HeaderAvatarHost.Children.Add(AvatarPalette.BuildCircleAvatar(id, title, 38, conv?.AvatarUrl, _engine.MediaLoader, isSelfCloud: isSelf));
+
+        InspectorAvatarHost.Children.Clear();
+        InspectorAvatarHost.Children.Add(AvatarPalette.BuildCircleAvatar(id, title, 52, conv?.AvatarUrl, _engine.MediaLoader, isSelfCloud: isSelf));
+
+        RefreshHeaderLabel();
+        RefreshHeaderMuteIcon();
+        RefreshPinsBar();
+    }
+
+    private void UpdateTypingSubtitle()
+    {
+        if (_engine is null) return;
+        if (!string.IsNullOrEmpty(_engine.TypingIndicator))
+        {
+            HeaderSubtitle.Text = _engine.TypingIndicator;
+            HeaderSubtitle.Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush");
+        }
+        else
+        {
+            HeaderSubtitle.Text = _baseSubtitle;
+            HeaderSubtitle.Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
+        }
+    }
+
+    private void RefreshHeaderMuteIcon()
+    {
+        if (_engine?.OpenConversationId is not string id) return;
+        var muted = _engine.NotificationSettings.IsMuted(id);
+        HeaderMuteIcon.Glyph = muted ? "\uE74F" : "\uEA8F";
+    }
+
+    private void RefreshHeaderLabel()
+    {
+        if (_engine?.OpenConversationId is not string id) return;
+        var lbl = _engine.ConversationExtras.LabelOf(id);
+        if (lbl is not null)
+        {
+            var col = AvatarPalette.ParseHexColor(lbl.ColorHex, Color.FromArgb(255, 51, 144, 236));
+            HeaderLabelBadge.Background = new SolidColorBrush(Color.FromArgb(34, col.R, col.G, col.B));
+            HeaderLabelText.Text = lbl.Name;
+            HeaderLabelText.Foreground = new SolidColorBrush(col);
+            HeaderLabelBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            HeaderLabelBadge.Visibility = Visibility.Collapsed;
+        }
+
+        // Populate quick label categorizer flyout
+        HeaderLabelFlyout.Items.Clear();
+        var none = new MenuFlyoutItem { Text = "Bỏ phân loại" };
+        none.Click += (_, _) => _engine.SetConversationLabel(id, null);
+        HeaderLabelFlyout.Items.Add(none);
+        if (_engine.ConversationExtras.Labels.Count > 0)
+        {
+            HeaderLabelFlyout.Items.Add(new MenuFlyoutSeparator());
+            foreach (var l in _engine.ConversationExtras.Labels)
+            {
+                var item = new ToggleMenuFlyoutItem { Text = l.Name, IsChecked = lbl?.Id == l.Id };
+                var lid = l.Id;
+                item.Click += (_, _) => _engine.SetConversationLabel(id, lid);
+                HeaderLabelFlyout.Items.Add(item);
+            }
+        }
+    }
+
+    private void RefreshPinsBar()
+    {
+        if (_engine is null || _engine.CurrentPins.Items.Count == 0)
+        {
+            PinnedBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var top = _engine.CurrentPins.Items[0];
+        var countSuffix = _engine.CurrentPins.Items.Count > 1 ? $" · {_engine.CurrentPins.Items.Count} mục" : "";
+        PinHeaderText.Text = $"{top.KindLabel} đã ghim{countSuffix}";
+        PinTitleText.Text = string.IsNullOrEmpty(top.Sender) ? top.Title : $"{top.Sender}: {top.Title}";
+        UnpinTopBtn.Visibility = _engine.CurrentPins.CanPin ? Visibility.Visible : Visibility.Collapsed;
+        PinnedBar.Visibility = Visibility.Visible;
+    }
+
+    // ---- Telegram Grouped Message Timeline ----
+
+    private void RebuildMessages(bool forceScrollBottom)
+    {
+        if (_engine is null) return;
+        var convId = _engine.OpenConversationId;
+        if (string.IsNullOrEmpty(convId)) return;
+
+        var conv = _engine.Conversations.FirstOrDefault(c => c.Id == convId);
+        var isGroup = conv?.IsGroup == true;
+        var isDark = ActualTheme == ElementTheme.Dark;
+
+        _lastRenderedConvId = convId;
+        _lastRenderedCount = _engine.CurrentMessages.Count;
+        LoadOlderBtn.Visibility = _engine.CurrentChatHasMore ? Visibility.Visible : Visibility.Collapsed;
+
+        MessagesStack.Children.Clear();
+        var msgs = _engine.CurrentMessages;
+        DateOnly? lastDay = null;
+
+        for (var i = 0; i < msgs.Count; i++)
+        {
+            var msg = msgs[i];
+            var day = DateOnly.FromDateTime(msg.Date.ToLocalTime().DateTime);
+            if (lastDay != day)
+            {
+                lastDay = day;
+                MessagesStack.Children.Add(BuildDateSeparator(day));
+            }
+
+            if (msg.IsStandalone)
+            {
+                MessagesStack.Children.Add(BuildStandalonePill(msg));
+                continue;
+            }
+
+            // Smart Telegram message grouping: same sender within 5 minutes on same day
+            var prev = i > 0 ? msgs[i - 1] : null;
+            var next = i + 1 < msgs.Count ? msgs[i + 1] : null;
+
+            bool SameGroup(ChatMessage? other)
+            {
+                if (other is null || other.IsStandalone) return false;
+                if (other.IsMine != msg.IsMine) return false;
+                if (!msg.IsMine && !string.Equals(other.SenderId, msg.SenderId, StringComparison.Ordinal)) return false;
+                if (DateOnly.FromDateTime(other.Date.ToLocalTime().DateTime) != day) return false;
+                return Math.Abs((msg.Date - other.Date).TotalMinutes) <= 5.0;
+            }
+
+            var isFirstInGroup = !SameGroup(prev);
+            var isLastInGroup = !SameGroup(next);
+            MessagesStack.Children.Add(BuildMessageElement(msg, isGroup, isFirstInGroup, isLastInGroup, isDark));
+        }
+
+        if (forceScrollBottom)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                MessagesScroller.UpdateLayout();
+                MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: true);
+                ScrollBottomFab.Visibility = Visibility.Collapsed;
+            });
+        }
+    }
+
+    private FrameworkElement BuildDateSeparator(DateOnly day)
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var label = day == today
+            ? "Hôm nay"
+            : day == today.AddDays(-1)
+                ? "Hôm qua"
+                : day.ToString("dd 'tháng' M, yyyy");
+
+        return new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 12, 0, 8),
+            Padding = new Thickness(12, 3.5, 12, 4),
+            CornerRadius = new CornerRadius(12),
+            Background = AvatarPalette.ThemeBrush(this, "TgDatePillBgBrush"),
+            Child = new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AvatarPalette.ThemeBrush(this, "TgDatePillFgBrush")
+            }
+        };
+    }
+
+    private FrameworkElement BuildStandalonePill(ChatMessage msg) => new Border
+    {
+        HorizontalAlignment = HorizontalAlignment.Center,
+        MaxWidth = 500,
+        Margin = new Thickness(0, 6, 0, 6),
+        Padding = new Thickness(12, 4, 12, 4.5),
+        CornerRadius = new CornerRadius(12),
+        Background = AvatarPalette.ThemeBrush(this, "TgDatePillBgBrush"),
+        Child = new TextBlock
+        {
+            Text = msg.Text,
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            Foreground = AvatarPalette.ThemeBrush(this, "TgDatePillFgBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center
+        }
+    };
+
+    private FrameworkElement BuildMessageElement(ChatMessage msg, bool isGroup, bool isFirstInGroup, bool isLastInGroup, bool isDark)
+    {
+        var isMine = msg.IsMine;
+        var topGap = isFirstInGroup ? 8 : 2;
+        var bottomGap = isLastInGroup ? 3 : 1;
+
+        var outerRow = new Grid
+        {
+            Margin = new Thickness(0, topGap, 0, bottomGap),
+            Background = new SolidColorBrush(Colors.Transparent) // catches hover cleanly
+        };
+
+        var alignStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 7,
+            HorizontalAlignment = isMine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom
+        };
+
+        // Peer 32px circular avatar in group chats (aligned to bottom message of consecutive group)
+        if (!isMine && isGroup)
+        {
+            if (isLastInGroup)
+            {
+                var av = AvatarPalette.BuildCircleAvatar(
+                    msg.SenderId,
+                    string.IsNullOrEmpty(msg.SenderName) ? "?" : msg.SenderName,
+                    size: 32,
+                    avatarUrl: msg.SenderAvatarUrl,
+                    mediaLoader: _engine?.MediaLoader);
+                av.VerticalAlignment = VerticalAlignment.Bottom;
+                alignStack.Children.Add(av);
+            }
+            else
+            {
+                alignStack.Children.Add(new Border { Width = 32, Height = 1 });
+            }
+        }
+
+        // Bubble + Reactions vertical column
+        var bubbleColumn = new StackPanel
+        {
+            MaxWidth = 520,
+            Spacing = 3
+        };
+
+        var isSticker = msg.KindType == MessageKindType.Sticker;
+        var isVisualMediaOnly = msg.KindType is MessageKindType.Photo or MessageKindType.Gif or MessageKindType.Video
+                                && (string.IsNullOrEmpty(msg.Text) || msg.Text.StartsWith('['));
+
+        var bubbleBg = AvatarPalette.ThemeBrush(this, isMine ? "TgOutBubbleBrush" : "TgInBubbleBrush");
+        var bubbleFg = AvatarPalette.ThemeBrush(this, isMine ? "TgOutBubbleFgBrush" : "TgInBubbleFgBrush");
+        var metaFg = AvatarPalette.ThemeBrush(this, isMine ? "TgOutMetaBrush" : "TgInMetaBrush");
+
+        var bubbleContent = new StackPanel { Spacing = 4 };
+
+        // Sender name inside bubble top (Telegram Desktop group chat style!)
+        if (!isMine && isGroup && isFirstInGroup && !isSticker && !string.IsNullOrEmpty(msg.SenderName))
+        {
+            bubbleContent.Children.Add(new TextBlock
+            {
+                Text = msg.SenderName,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AvatarPalette.SenderNameBrush(msg.SenderId, isDark),
+                Margin = isVisualMediaOnly ? new Thickness(10, 6, 10, 2) : new Thickness(0, 0, 0, 1)
+            });
+        }
+
+        // Reply Quote Block
+        if (msg.Quote is { } quote)
+        {
+            var qBarColor = AvatarPalette.ThemeBrush(this, isMine ? "TgQuoteOutBarBrush" : "TgAccentBrush");
+            var qBg = AvatarPalette.ThemeBrush(this, isMine ? "TgQuoteOutBgBrush" : "TgQuoteBgBrush");
+            var qGrid = new Grid { ColumnSpacing = 8, Padding = new Thickness(8, 5, 10, 5) };
+            qGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.5) });
+            qGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            qGrid.Children.Add(new Border { Background = qBarColor, CornerRadius = new CornerRadius(1.5) });
+            var qText = new StackPanel { Spacing = 1 };
+            qText.Children.Add(new TextBlock { Text = quote.SenderName, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = qBarColor, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis });
+            qText.Children.Add(new TextBlock { Text = quote.Text, FontSize = 11.5, Foreground = bubbleFg, Opacity = 0.82, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis });
+            Grid.SetColumn(qText, 1);
+            qGrid.Children.Add(qText);
+            bubbleContent.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = qBg,
+                Margin = isVisualMediaOnly ? new Thickness(6, 4, 6, 2) : new Thickness(0, 0, 0, 2),
+                Child = qGrid
+            });
+        }
+
+        // Body content
+        var metaText = BuildCompactMeta(msg);
+        bubbleContent.Children.Add(BuildMessageBody(msg, bubbleFg, metaText, isVisualMediaOnly));
+
+        // Compact bottom-right timestamp + Telegram checkmarks (skipped when overlaid on media)
+        if (!isVisualMediaOnly)
+        {
+            var metaBlock = new TextBlock
+            {
+                Text = metaText,
+                FontSize = 10.5,
+                Foreground = isSticker
+                    ? AvatarPalette.ThemeBrush(this, "TgDatePillFgBrush")
+                    : (msg.Status == MessageStatus.Failed ? AvatarPalette.ThemeBrush(this, "TgDangerBrush") : metaFg),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(8, -1, 0, 0)
+            };
+
+            if (isSticker)
+            {
+                bubbleContent.Children.Add(new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Padding = new Thickness(7, 1.5, 7, 2),
+                    CornerRadius = new CornerRadius(9),
+                    Background = AvatarPalette.ThemeBrush(this, "TgDatePillBgBrush"),
+                    Child = metaBlock
+                });
+            }
+            else
+            {
+                bubbleContent.Children.Add(metaBlock);
+            }
+        }
+
+        // Adaptive Telegram bubble corner radii
+        var radius = ComputeTelegramBubbleRadius(isMine, isFirstInGroup, isLastInGroup);
+        var pad = isSticker
+            ? new Thickness(2)
+            : (isVisualMediaOnly ? new Thickness(3) : new Thickness(11, 7, 11, 6));
+
+        var flyout = BuildMessageContextFlyout(msg);
+        var bubble = new Border
+        {
+            Padding = pad,
+            CornerRadius = radius,
+            Background = isSticker ? new SolidColorBrush(Colors.Transparent) : bubbleBg,
+            BorderBrush = isSticker ? null : AvatarPalette.ThemeBrush(this, "TgBubbleBorderBrush"),
+            BorderThickness = isSticker ? new Thickness(0) : new Thickness(0.75),
+            Child = bubbleContent,
+            ContextFlyout = flyout
+        };
+
+        // Telegram power-user shortcut: double-click bubble to Reply!
+        bubble.DoubleTapped += (_, _) =>
+        {
+            _replyingTo = msg;
+            UpdateReplyBanner();
+            ComposerInput.Focus(FocusState.Programmatic);
+        };
+
+        bubbleColumn.Children.Add(bubble);
+
+        // Reactions bar
+        if (msg.Reactions.Count > 0)
+        {
+            var rxPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                HorizontalAlignment = isMine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                Margin = new Thickness(2, 1, 2, 0)
+            };
+            foreach (var r in msg.Reactions)
+            {
+                var chipBg = AvatarPalette.ThemeBrush(this, r.IncludesMe ? "TgReactionMineBgBrush" : "TgReactionBgBrush");
+                var btn = new Button
+                {
+                    Content = r.Display,
+                    FontSize = 11.5,
+                    Padding = new Thickness(8, 2, 8, 2),
+                    MinHeight = 22,
+                    CornerRadius = new CornerRadius(11),
+                    BorderThickness = new Thickness(0),
+                    Background = chipBg
+                };
+                var emoji = r.Emoji;
+                btn.Click += (_, _) => _engine?.ReactToMessage(msg.ConversationId, msg.Id, emoji);
+                rxPanel.Children.Add(btn);
+            }
+            bubbleColumn.Children.Add(rxPanel);
+        }
+
+        // Telegram-style Hover Quick-Action Pill (❤️ · ↩ · ⋯)
+        var hoverBar = BuildHoverActionPill(msg, flyout);
+        hoverBar.Opacity = 0;
+        hoverBar.IsHitTestVisible = false;
+        hoverBar.VerticalAlignment = VerticalAlignment.Center;
+
+        if (isMine)
+        {
+            alignStack.Children.Add(hoverBar);
+            alignStack.Children.Add(bubbleColumn);
+        }
+        else
+        {
+            alignStack.Children.Add(bubbleColumn);
+            alignStack.Children.Add(hoverBar);
+        }
+
+        outerRow.PointerEntered += (_, _) => { hoverBar.Opacity = 1; hoverBar.IsHitTestVisible = true; };
+        outerRow.PointerExited += (_, _) => { hoverBar.Opacity = 0; hoverBar.IsHitTestVisible = false; };
+        outerRow.Children.Add(alignStack);
+        return outerRow;
+    }
+
+    private Border BuildHoverActionPill(ChatMessage msg, MenuFlyout contextFlyout)
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1 };
+
+        var heartBtn = new Button
+        {
+            Content = new TextBlock { Text = "❤️", FontSize = 12 },
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+        ToolTipService.SetToolTip(heartBtn, "Thả tim");
+        heartBtn.Click += (_, _) => _engine?.ReactToMessage(msg.ConversationId, msg.Id, "❤️");
+
+        var replyBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE97A", FontSize = 12, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush") },
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+        ToolTipService.SetToolTip(replyBtn, "Trả lời");
+        replyBtn.Click += (_, _) =>
+        {
+            _replyingTo = msg;
+            UpdateReplyBanner();
+            ComposerInput.Focus(FocusState.Programmatic);
+        };
+
+        var moreBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE712", FontSize = 12, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush") },
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+        ToolTipService.SetToolTip(moreBtn, "Thêm tùy chọn");
+        moreBtn.Click += (s, _) => { if (s is FrameworkElement fe) contextFlyout.ShowAt(fe); };
+
+        panel.Children.Add(heartBtn);
+        panel.Children.Add(replyBtn);
+        panel.Children.Add(moreBtn);
+
+        return new Border
+        {
+            Padding = new Thickness(3, 2, 3, 2),
+            CornerRadius = new CornerRadius(16),
+            Background = AvatarPalette.ThemeBrush(this, "TgHoverToolbarBgBrush"),
+            BorderBrush = AvatarPalette.ThemeBrush(this, "TgBubbleBorderBrush"),
+            BorderThickness = new Thickness(0.75),
+            Child = panel
+        };
+    }
+
+    private static string BuildCompactMeta(ChatMessage msg)
+    {
+        var lockPrefix = msg.IsE2EE ? "🔒 " : "";
+        if (!msg.IsMine) return lockPrefix + msg.TimeText;
+        var tick = msg.Status switch
+        {
+            MessageStatus.Sending => " ⏱",
+            MessageStatus.Sent => " ✓",
+            MessageStatus.Delivered => " ✓✓",
+            MessageStatus.Seen => " ✓✓",
+            MessageStatus.Failed => " ⚠",
+            _ => ""
+        };
+        return lockPrefix + msg.TimeText + tick;
+    }
+
+    private static CornerRadius ComputeTelegramBubbleRadius(bool isMine, bool isFirst, bool isLast)
+    {
+        const double r = 14;
+        const double tight = 4;
+        if (isMine)
+        {
+            var topRight = isFirst ? r : tight;
+            var bottomRight = isLast ? tight : tight;
+            return new CornerRadius(r, topRight, bottomRight, r);
+        }
+        else
+        {
+            var topLeft = isFirst ? r : tight;
+            var bottomLeft = isLast ? tight : tight;
+            return new CornerRadius(topLeft, r, r, bottomLeft);
+        }
+    }
+
+    private FrameworkElement BuildMessageBody(ChatMessage msg, Brush fg, string metaText, bool overlayMeta)
+    {
+        switch (msg.KindType)
+        {
+            case MessageKindType.Recalled:
+                return new TextBlock
+                {
+                    Text = "Tin nhắn đã được thu hồi",
+                    FontStyle = Windows.UI.Text.FontStyle.Italic,
+                    FontSize = 13.5,
+                    Foreground = fg,
+                    Opacity = 0.62
+                };
+
+            case MessageKindType.Photo or MessageKindType.Gif or MessageKindType.Sticker:
+            {
+                var stack = new StackPanel { Spacing = 6 };
+                var img = new Image
+                {
+                    MaxWidth = msg.KindType == MessageKindType.Sticker ? 148 : 340,
+                    MaxHeight = msg.KindType == MessageKindType.Sticker ? 148 : 340,
+                    Stretch = Stretch.Uniform
+                };
+                var url = msg.MediaUrl ?? msg.ThumbnailUrl;
+                _ = LoadMessageImageAsync(img, msg, url);
+
+                var mediaGrid = new Grid();
+                var frame = new Border { CornerRadius = new CornerRadius(11), Child = img };
+                mediaGrid.Children.Add(frame);
+
+                if (overlayMeta && msg.KindType != MessageKindType.Sticker)
+                {
+                    mediaGrid.Children.Add(new Border
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Margin = new Thickness(0, 0, 7, 7),
+                        Padding = new Thickness(7, 2, 7, 2.5),
+                        CornerRadius = new CornerRadius(10),
+                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
+                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                    });
+                }
+
+                if (msg.KindType == MessageKindType.Photo && !string.IsNullOrEmpty(url))
+                {
+                    mediaGrid.Tapped += (_, _) =>
+                    {
+                        if (_engine is null) return;
+                        new MediaViewerWindow(_engine, url, msg.Text, msg.ConversationId, msg.Id).Activate();
+                    };
+                }
+                stack.Children.Add(mediaGrid);
+                if (!string.IsNullOrEmpty(msg.Text) && !msg.Text.StartsWith('['))
+                {
+                    stack.Children.Add(new TextBlock
+                    {
+                        Text = msg.Text,
+                        FontSize = 13.5,
+                        Foreground = fg,
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true,
+                        Margin = new Thickness(4, 0, 4, 0)
+                    });
+                }
+                return stack;
+            }
+
+            case MessageKindType.Video:
+            {
+                var url = msg.ThumbnailUrl ?? msg.MediaUrl;
+                var img = new Image { MaxWidth = 320, MaxHeight = 240, Stretch = Stretch.Uniform };
+                _ = LoadMessageImageAsync(img, msg, url, kind: "videoThumb");
+                var overlay = new Grid();
+                overlay.Children.Add(new Border { CornerRadius = new CornerRadius(11), Child = img });
+                overlay.Children.Add(new Border
+                {
+                    Width = 48,
+                    Height = 48,
+                    CornerRadius = new CornerRadius(24),
+                    Background = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0)),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new FontIcon { Glyph = "\uE768", FontSize = 18, Foreground = new SolidColorBrush(Colors.White) }
+                });
+                if (msg.DurationSec > 0)
+                {
+                    overlay.Children.Add(new Border
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Margin = new Thickness(8, 8, 0, 0),
+                        Padding = new Thickness(7, 2, 7, 2),
+                        CornerRadius = new CornerRadius(8),
+                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
+                        Child = new TextBlock { Text = TimeSpan.FromSeconds(msg.DurationSec).ToString(@"m\:ss"), FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                    });
+                }
+                if (overlayMeta)
+                {
+                    overlay.Children.Add(new Border
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Margin = new Thickness(0, 0, 7, 7),
+                        Padding = new Thickness(7, 2, 7, 2.5),
+                        CornerRadius = new CornerRadius(10),
+                        Background = new SolidColorBrush(Color.FromArgb(148, 0, 0, 0)),
+                        Child = new TextBlock { Text = metaText, FontSize = 10.5, Foreground = new SolidColorBrush(Colors.White) }
+                    });
+                }
+                overlay.Tapped += async (_, _) =>
+                {
+                    if (_engine is null) return;
+                    var local = await _engine.ResolveMediaLocalPathAsync(msg.ConversationId, msg.Id, "video");
+                    if (local is not null) _engine.OpenLocalOrWebUrl(local);
+                    else if (!string.IsNullOrEmpty(msg.MediaUrl)) _engine.OpenLocalOrWebUrl(msg.MediaUrl);
+                };
+                return overlay;
+            }
+
+            case MessageKindType.Voice:
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, MinWidth = 170 };
+                var playCircle = new Border
+                {
+                    Width = 36,
+                    Height = 36,
+                    CornerRadius = new CornerRadius(18),
+                    Background = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
+                    Child = new FontIcon { Glyph = "\uE768", FontSize = 14, Foreground = new SolidColorBrush(Colors.White) }
+                };
+                row.Children.Add(playCircle);
+                var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+                meta.Children.Add(new TextBlock { Text = "Tin nhắn thoại", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = fg });
+                meta.Children.Add(new TextBlock
+                {
+                    Text = msg.DurationSec > 0 ? TimeSpan.FromSeconds(msg.DurationSec).ToString(@"m\:ss") : "Âm thanh",
+                    FontSize = 11.5,
+                    Foreground = fg,
+                    Opacity = 0.7
+                });
+                row.Children.Add(meta);
+                row.Tapped += (_, _) => { if (!string.IsNullOrEmpty(msg.MediaUrl)) _engine?.OpenLocalOrWebUrl(msg.MediaUrl); };
+                return row;
+            }
+
+            case MessageKindType.File:
+            {
+                var grid = new Grid { ColumnSpacing = 10, MinWidth = 190 };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var iconBadge = new Border
+                {
+                    Width = 40,
+                    Height = 40,
+                    CornerRadius = new CornerRadius(20),
+                    Background = AvatarPalette.ThemeBrush(this, "TgAccentBrush"),
+                    Child = new FontIcon { Glyph = "\uE7C3", FontSize = 17, Foreground = new SolidColorBrush(Colors.White) }
+                };
+                grid.Children.Add(iconBadge);
+
+                var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 1 };
+                info.Children.Add(new TextBlock { Text = msg.FileName ?? msg.Text, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = fg, TextWrapping = TextWrapping.Wrap });
+                if (!string.IsNullOrEmpty(msg.FormattedFileSize))
+                    info.Children.Add(new TextBlock { Text = msg.FormattedFileSize, FontSize = 11.5, Foreground = fg, Opacity = 0.7 });
+                Grid.SetColumn(info, 1);
+                grid.Children.Add(info);
+
+                var btn = new Button { Content = grid, Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0) };
+                btn.Click += (_, _) => { if (!string.IsNullOrEmpty(msg.MediaUrl)) _engine?.OpenLocalOrWebUrl(msg.MediaUrl); };
+                return btn;
+            }
+
+            case MessageKindType.Link:
+            {
+                var stack = new StackPanel { Spacing = 6 };
+                if (!string.IsNullOrEmpty(msg.Text))
+                    stack.Children.Add(new TextBlock { Text = msg.Text, FontSize = 13.5, Foreground = fg, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+
+                var cardGrid = new Grid { ColumnSpacing = 8, Padding = new Thickness(8, 5, 8, 5) };
+                cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.5) });
+                cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                cardGrid.Children.Add(new Border { Background = AvatarPalette.ThemeBrush(this, "TgAccentBrush"), CornerRadius = new CornerRadius(1.5) });
+
+                var cardInfo = new StackPanel { Spacing = 2 };
+                var linkBtn = new HyperlinkButton
+                {
+                    Content = msg.LinkTitle ?? msg.MediaUrl ?? "Mở liên kết",
+                    Padding = new Thickness(0),
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold
+                };
+                linkBtn.Click += (_, _) => { if (!string.IsNullOrEmpty(msg.MediaUrl)) _engine?.OpenLocalOrWebUrl(msg.MediaUrl); };
+                cardInfo.Children.Add(linkBtn);
+                if (!string.IsNullOrEmpty(msg.LinkDescription))
+                    cardInfo.Children.Add(new TextBlock { Text = msg.LinkDescription, FontSize = 12, Foreground = fg, Opacity = 0.78, TextWrapping = TextWrapping.Wrap, MaxLines = 3, TextTrimming = TextTrimming.CharacterEllipsis });
+                Grid.SetColumn(cardInfo, 1);
+                cardGrid.Children.Add(cardInfo);
+
+                stack.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = AvatarPalette.ThemeBrush(this, "TgQuoteBgBrush"),
+                    Child = cardGrid
+                });
+                return stack;
+            }
+
+            case MessageKindType.Poll:
+                return new StackPanel
+                {
+                    Spacing = 4,
+                    Children =
+                    {
+                        new TextBlock { Text = "Bình chọn", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush") },
+                        new TextBlock { Text = msg.PollQuestion ?? msg.Text, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = fg, TextWrapping = TextWrapping.Wrap }
+                    }
+                };
+
+            case MessageKindType.ContactCard:
+                return new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = "Danh thiếp", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush") },
+                        new TextBlock { Text = msg.ContactName ?? msg.Text, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = fg },
+                        new TextBlock { Text = msg.ContactPhone ?? "", FontSize = 12, Foreground = fg, Opacity = 0.78 }
+                    }
+                };
+
+            case MessageKindType.Call:
+                return new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 9,
+                    Children =
+                    {
+                        new Border
+                        {
+                            Width = 34, Height = 34, CornerRadius = new CornerRadius(17),
+                            Background = AvatarPalette.ThemeBrush(this, "TgAccentSoftBrush"),
+                            Child = new FontIcon { Glyph = "\uE717", FontSize = 15, Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush") }
+                        },
+                        new StackPanel
+                        {
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Children =
+                            {
+                                new TextBlock { Text = msg.CallTitle ?? "Cuộc gọi", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = fg },
+                                new TextBlock { Text = msg.CallDetail ?? "", FontSize = 11.5, Foreground = fg, Opacity = 0.72 }
+                            }
+                        }
+                    }
+                };
+
+            default:
+                return new TextBlock
+                {
+                    Text = msg.Text,
+                    FontSize = 13.8,
+                    LineHeight = 19.5,
+                    Foreground = fg,
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true
+                };
+        }
+    }
+
+    private async Task LoadMessageImageAsync(Image img, ChatMessage msg, string? url, string kind = "photo")
+    {
+        if (_engine is null) return;
+        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine.MediaLoader);
+        if (src is null)
+        {
+            var local = await _engine.ResolveMediaLocalPathAsync(msg.ConversationId, msg.Id, kind);
+            if (local is not null) src = await ImageCacheHelper.LoadUrlAsync(local, _engine.MediaLoader);
+        }
+        if (src is not null) img.Source = src;
+    }
+
+    private MenuFlyout BuildMessageContextFlyout(ChatMessage msg)
+    {
+        var menu = new MenuFlyout();
+
+        var reply = new MenuFlyoutItem { Text = "Trả lời", Icon = new FontIcon { Glyph = "\uE97A" } };
+        reply.Click += (_, _) => { _replyingTo = msg; UpdateReplyBanner(); ComposerInput.Focus(FocusState.Programmatic); };
+        menu.Items.Add(reply);
+
+        var rxSub = new MenuFlyoutSubItem { Text = "Thả cảm xúc", Icon = new FontIcon { Glyph = "\uE76E" } };
+        foreach (var (emoji, label) in QuickReactions)
+        {
+            var item = new MenuFlyoutItem { Text = $"{emoji}  {label}" };
+            item.Click += (_, _) => _engine?.ReactToMessage(msg.ConversationId, msg.Id, emoji);
+            rxSub.Items.Add(item);
+        }
+        menu.Items.Add(rxSub);
+
+        if (!string.IsNullOrEmpty(msg.Text) && !msg.Menu.Protected)
+        {
+            var copy = new MenuFlyoutItem { Text = "Sao chép", Icon = new FontIcon { Glyph = "\uE8C8" } };
+            copy.Click += (_, _) => _engine?.CopyText(msg.Text);
+            menu.Items.Add(copy);
+        }
+
+        if (msg.Menu.Forward == "ok")
+        {
+            var fwd = new MenuFlyoutItem { Text = "Chuyển tiếp…", Icon = new FontIcon { Glyph = "\uE72A" } };
+            fwd.Click += async (_, _) => await ShowForwardDialogAsync(msg);
+            menu.Items.Add(fwd);
+        }
+
+        if (msg.Menu.Pin)
+        {
+            var pin = new MenuFlyoutItem { Text = "Ghim tin nhắn", Icon = new FontIcon { Glyph = "\uE718" } };
+            pin.Click += async (_, _) => { if (_engine is not null) await _engine.PinMessageAsync(msg.ConversationId, msg.Id); };
+            menu.Items.Add(pin);
+        }
+
+        if (msg.Menu.Star is "star" or "unstar")
+        {
+            var on = msg.Menu.Star == "star";
+            var star = new MenuFlyoutItem { Text = on ? "Đánh dấu tin nhắn" : "Bỏ đánh dấu", Icon = new FontIcon { Glyph = "\uE734" } };
+            star.Click += async (_, _) => { if (_engine is not null) await _engine.ToggleStarMessageAsync(msg.ConversationId, msg.Id, on); };
+            menu.Items.Add(star);
+        }
+
+        if (msg.Menu.Recall || !string.IsNullOrEmpty(msg.Menu.Delete))
+            menu.Items.Add(new MenuFlyoutSeparator());
+
+        if (msg.Menu.Recall)
+        {
+            var recall = new MenuFlyoutItem { Text = "Thu hồi", Icon = new FontIcon { Glyph = "\uE7A7" } };
+            recall.Click += async (_, _) => { if (_engine is not null) await _engine.RecallMessageAsync(msg.ConversationId, msg.Id); };
+            menu.Items.Add(recall);
+        }
+
+        if (!string.IsNullOrEmpty(msg.Menu.Delete))
+        {
+            var del = new MenuFlyoutItem { Text = msg.Menu.Delete == "plain" ? "Xóa" : "Xóa chỉ ở phía tôi", Icon = new FontIcon { Glyph = "\uE74D" } };
+            del.Click += async (_, _) => { if (_engine is not null) await _engine.DeleteMessageForMeAsync(msg.ConversationId, msg.Id); };
+            menu.Items.Add(del);
+        }
+
+        return menu;
+    }
+
+    // ---- Scroll FAB ----
+
+    private void OnMessagesViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        var distFromBottom = MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset;
+        ScrollBottomFab.Visibility = distFromBottom > 180 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnScrollBottomClick(object sender, RoutedEventArgs e)
+    {
+        MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: false);
+    }
+
+    // ---- Composer ----
+
+    private void UpdateSendButtonAccent()
+    {
+        var hasText = !string.IsNullOrWhiteSpace(ComposerInput.Text);
+        SendIcon.Foreground = hasText
+            ? AvatarPalette.ThemeBrush(this, "TgAccentBrush")
+            : AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
+    }
+
+    private void OnComposerPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape && _replyingTo is not null)
+        {
+            _replyingTo = null;
+            UpdateReplyBanner();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == VirtualKey.Enter)
+        {
+            var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+            if (!shift)
+            {
+                e.Handled = true;
+                _ = SendCurrentTextAsync();
+            }
+        }
+    }
+
+    private async void OnComposerTextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateSendButtonAccent();
+        if (_engine is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        var text = ComposerInput.Text ?? "";
+        var at = text.LastIndexOf('@');
+        if (at >= 0 && (at == 0 || char.IsWhiteSpace(text[at - 1])))
+        {
+            var query = text[(at + 1)..];
+            if (!query.Contains('\n') && query.Length <= 24)
+            {
+                var candidates = await _engine.GetMentionCandidatesAsync(_engine.OpenConversationId, query, _pendingMentions.Select(m => m.Uid).ToList());
+                if (candidates.Count > 0)
+                {
+                    MentionChips.Children.Clear();
+                    foreach (var c in candidates.Take(8))
+                    {
+                        var chip = new Button
+                        {
+                            Style = (Style)Application.Current.Resources["TgChipButtonStyle"],
+                            Content = $"@{c.Name}"
+                        };
+                        chip.Click += (_, _) => InsertMention(c, at);
+                        MentionChips.Children.Add(chip);
+                    }
+                    MentionPanel.Visibility = Visibility.Visible;
+                    return;
+                }
+            }
+        }
+        MentionPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void InsertMention(MentionCandidate candidate, int atIndex)
+    {
+        var text = ComposerInput.Text ?? "";
+        var mentionText = "@" + candidate.Name;
+        var prefix = text[..atIndex];
+        ComposerInput.Text = prefix + mentionText + " ";
+        ComposerInput.SelectionStart = ComposerInput.Text.Length;
+        _pendingMentions.Add(new MessageMention(candidate.Id, atIndex, mentionText.Length, candidate.IsAll));
+        MentionPanel.Visibility = Visibility.Collapsed;
+        ComposerInput.Focus(FocusState.Programmatic);
+    }
+
+    private async Task SendCurrentTextAsync()
+    {
+        if (_engine is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        var text = ComposerInput.Text ?? "";
+        if (string.IsNullOrWhiteSpace(text)) return;
+
+        var quoteId = _replyingTo?.Id;
+        var mentions = _pendingMentions.ToList();
+        ComposerInput.Text = "";
+        _replyingTo = null;
+        _pendingMentions.Clear();
+        UpdateReplyBanner();
+        MentionPanel.Visibility = Visibility.Collapsed;
+
+        var ok = await _engine.SendTextAsync(_engine.OpenConversationId, text, quoteId, mentions);
+        if (!ok && string.IsNullOrEmpty(ComposerInput.Text))
+            ComposerInput.Text = text;
+    }
+
+    private void UpdateReplyBanner()
+    {
+        if (_replyingTo is null)
+        {
+            ReplyBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+        ReplyAuthorText.Text = $"Trả lời {(_replyingTo.IsMine ? "chính mình" : _replyingTo.SenderName)}";
+        ReplyPreviewText.Text = _replyingTo.Text;
+        ReplyBanner.Visibility = Visibility.Visible;
+    }
+
+    private async void OnPickMediaClick(object sender, RoutedEventArgs e) => await PickAndSendFilesAsync(asDocuments: false);
+    private async void OnPickFilesClick(object sender, RoutedEventArgs e) => await PickAndSendFilesAsync(asDocuments: true);
+
+    private async Task PickAndSendFilesAsync(bool asDocuments)
+    {
+        if (_engine is null || _hostWindow is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        var picker = new FileOpenPicker { ViewMode = asDocuments ? PickerViewMode.List : PickerViewMode.Thumbnail };
+        if (asDocuments)
+        {
+            picker.FileTypeFilter.Add("*");
+        }
+        else
+        {
+            foreach (var ext in new[] { ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov" })
+                picker.FileTypeFilter.Add(ext);
+        }
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(_hostWindow));
+        var files = await picker.PickMultipleFilesAsync();
+        if (files is null || files.Count == 0) return;
+        await _engine.SendMediaFilesAsync(_engine.OpenConversationId, files.Select(f => f.Path).ToList(), asDocuments);
+    }
+
+    private async void OnSendMyCardClick(object sender, RoutedEventArgs e)
+    {
+        if (_engine is not null && !string.IsNullOrEmpty(_engine.OpenConversationId))
+            await _engine.SendMyContactCardAsync(_engine.OpenConversationId);
+    }
+
+    private async void OnCreateReminderClick(object sender, RoutedEventArgs e)
+    {
+        if (_engine is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        var titleBox = new TextBox { Header = "Nội dung nhắc hẹn", PlaceholderText = "Vd: Họp nhóm 15:00" };
+        var timePicker = new TimePicker { Header = "Giờ nhắc", Time = DateTime.Now.AddHours(1).TimeOfDay };
+        var datePicker = new DatePicker { Header = "Ngày nhắc", Date = DateTimeOffset.Now };
+        var dialog = new ContentDialog
+        {
+            Title = "Tạo nhắc hẹn",
+            PrimaryButtonText = "Tạo",
+            CloseButtonText = "Hủy",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot,
+            Content = new StackPanel { Spacing = 10, Children = { titleBox, datePicker, timePicker } }
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(titleBox.Text))
+        {
+            var start = new DateTimeOffset(datePicker.Date.Date + timePicker.Time, DateTimeOffset.Now.Offset);
+            await _engine.CreateReminderAsync(_engine.OpenConversationId, titleBox.Text.Trim(), start);
+        }
+    }
+
+    private async Task ShowForwardDialogAsync(ChatMessage msg)
+    {
+        if (_engine is null) return;
+        var list = new ListView { SelectionMode = ListViewSelectionMode.Multiple, MaxHeight = 360 };
+        foreach (var conv in _engine.Conversations.Take(50))
+            list.Items.Add(new ListViewItem { Content = conv.DisplayName, Tag = conv.Id });
+
+        var dialog = new ContentDialog
+        {
+            Title = "Chuyển tiếp tin nhắn đến",
+            PrimaryButtonText = "Gửi",
+            CloseButtonText = "Hủy",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot,
+            Content = list
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            var targets = list.SelectedItems.OfType<ListViewItem>().Select(i => i.Tag as string).OfType<string>().ToList();
+            if (targets.Count > 0) await _engine.ForwardMessageAsync(msg.ConversationId, msg.Id, targets);
+        }
+    }
+
+    // ---- Sticker Picker ----
+
+    private async void OnOpenStickerFlyout(object sender, RoutedEventArgs e)
+    {
+        if (_engine is null) return;
+        StickerTabsPanel.Children.Clear();
+        StickerGrid.Items.Clear();
+        var tabs = await _engine.GetStickerTabsAsync();
+        if (tabs.Count == 0)
+        {
+            StickerTabsPanel.Children.Add(new TextBlock { Text = "Chưa tải được sticker", FontSize = 12, Opacity = 0.7 });
+            return;
+        }
+        foreach (var tab in tabs.Take(12))
+        {
+            var btn = new Button
+            {
+                Style = (Style)Application.Current.Resources["TgChipButtonStyle"],
+                Content = string.IsNullOrEmpty(tab.Name) ? $"#{tab.Id}" : tab.Name
+            };
+            var tabId = tab.Id;
+            btn.Click += async (_, _) => await LoadStickerTabAsync(tabId);
+            StickerTabsPanel.Children.Add(btn);
+        }
+        await LoadStickerTabAsync(tabs[0].Id);
+    }
+
+    private async Task LoadStickerTabAsync(int tabId)
+    {
+        if (_engine is null) return;
+        StickerGrid.Items.Clear();
+        var stickers = await _engine.GetStickersInTabAsync(tabId);
+        foreach (var s in stickers.Take(48))
+        {
+            var img = new Image { Width = 68, Height = 68, Stretch = Stretch.Uniform, Tag = s };
+            _ = LoadSimpleImageAsync(img, s.Url);
+            StickerGrid.Items.Add(img);
+        }
+    }
+
+    private async Task LoadSimpleImageAsync(Image img, string url)
+    {
+        var src = await ImageCacheHelper.LoadUrlAsync(url, _engine?.MediaLoader);
+        if (src is not null) img.Source = src;
+    }
+
+    private async void OnStickerClicked(object sender, ItemClickEventArgs e)
+    {
+        if (_engine is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        if (e.ClickedItem is Image img && img.Tag is StickerEntry entry)
+        {
+            StickerFlyout.Hide();
+            await _engine.SendStickerAsync(_engine.OpenConversationId, entry);
+        }
+    }
+
+    // ---- Telegram Right Info & Shared Media Drawer ----
+
+    private void RebuildSharedTabs()
+    {
+        SharedTabsPanel.Children.Clear();
+        var accent = AvatarPalette.ThemeBrush(this, "TgAccentBrush");
+        var secondary = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
+
+        foreach (var (key, label) in new[] { ("images", "Ảnh/Video"), ("files", "Tệp"), ("links", "Liên kết") })
+        {
+            var active = _sharedKind == key;
+            var stack = new StackPanel { Spacing = 6 };
+            stack.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 12.5,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = active ? accent : secondary,
+                Padding = new Thickness(8, 2, 8, 0)
+            });
+            stack.Children.Add(new Border
+            {
+                Height = 2.5,
+                CornerRadius = new CornerRadius(1.5),
+                Background = active ? accent : new SolidColorBrush(Colors.Transparent)
+            });
+            var k = key;
+            var host = new Border { Background = new SolidColorBrush(Colors.Transparent), Child = stack };
+            host.Tapped += (_, _) =>
+            {
+                _sharedKind = k;
+                RebuildSharedTabs();
+                _ = LoadSharedMediaAsync();
+            };
+            SharedTabsPanel.Children.Add(host);
+        }
+    }
+
+    private void OnToggleInspector(object sender, RoutedEventArgs e)
+    {
+        var open = InspectorToggle.IsChecked == true;
+        InspectorPane.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        InspectorColumn.Width = open ? new GridLength(306) : new GridLength(0);
+        if (open) _ = LoadSharedMediaAsync();
+    }
+
+    private void OnCloseInspectorClick(object sender, RoutedEventArgs e)
+    {
+        InspectorToggle.IsChecked = false;
+        InspectorPane.Visibility = Visibility.Collapsed;
+        InspectorColumn.Width = new GridLength(0);
+    }
+
+    private async Task LoadSharedMediaAsync()
+    {
+        if (_engine is null || string.IsNullOrEmpty(_engine.OpenConversationId)) return;
+        SharedMediaStack.Children.Clear();
+        SharedMediaStack.Children.Add(new TextBlock { Text = "Đang tải…", FontSize = 12.5, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush") });
+        var (items, _, _) = await _engine.LoadSharedMediaAsync(_engine.OpenConversationId, _sharedKind);
+        SharedMediaStack.Children.Clear();
+        if (items.Count == 0)
+        {
+            SharedMediaStack.Children.Add(new TextBlock { Text = "Chưa có mục chia sẻ nào.", FontSize = 12.5, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush") });
+            return;
+        }
+
+        if (_sharedKind == "images")
+        {
+            // Telegram-style crisp 3-column photo grid!
+            var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
+            for (var c = 0; c < 3; c++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            for (var idx = 0; idx < items.Count; idx++)
+            {
+                var rowIdx = idx / 3;
+                var colIdx = idx % 3;
+                while (grid.RowDefinitions.Count <= rowIdx)
+                    grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(88) });
+
+                var item = items[idx];
+                var img = new Image { Stretch = Stretch.UniformToFill };
+                var url = item.ThumbnailUrl ?? item.MediaUrl;
+                _ = LoadMessageImageAsync(img, item, url);
+                var tile = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = AvatarPalette.ThemeBrush(this, "TgSearchBgBrush"),
+                    Child = img
+                };
+                if (!string.IsNullOrEmpty(url))
+                {
+                    tile.Tapped += (_, _) => new MediaViewerWindow(_engine, url, item.Text, item.ConversationId, item.Id).Activate();
+                }
+                Grid.SetRow(tile, rowIdx);
+                Grid.SetColumn(tile, colIdx);
+                grid.Children.Add(tile);
+            }
+            SharedMediaStack.Children.Add(grid);
+        }
+        else
+        {
+            foreach (var item in items)
+            {
+                var row = new Grid { ColumnSpacing = 10, Padding = new Thickness(8, 7, 8, 7) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.Children.Add(new Border
+                {
+                    Width = 34,
+                    Height = 34,
+                    CornerRadius = new CornerRadius(17),
+                    Background = AvatarPalette.ThemeBrush(this, "TgAccentSoftBrush"),
+                    Child = new FontIcon
+                    {
+                        Glyph = _sharedKind == "files" ? "\uE7C3" : "\uE71B",
+                        FontSize = 14,
+                        Foreground = AvatarPalette.ThemeBrush(this, "TgAccentBrush")
+                    }
+                });
+                var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                info.Children.Add(new TextBlock
+                {
+                    Text = item.FileName ?? item.LinkTitle ?? item.Text,
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                info.Children.Add(new TextBlock
+                {
+                    Text = !string.IsNullOrEmpty(item.FormattedFileSize) ? item.FormattedFileSize : item.Date.ToLocalTime().ToString("dd/MM/yyyy"),
+                    FontSize = 11,
+                    Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush")
+                });
+                Grid.SetColumn(info, 1);
+                row.Children.Add(info);
+
+                var card = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Background = AvatarPalette.ThemeBrush(this, "TgSearchBgBrush"),
+                    Child = row
+                };
+                card.Tapped += (_, _) => { if (!string.IsNullOrEmpty(item.MediaUrl)) _engine.OpenLocalOrWebUrl(item.MediaUrl); };
+                SharedMediaStack.Children.Add(card);
+            }
+        }
+    }
+
+    private void OnSendClick(object sender, RoutedEventArgs e) => _ = SendCurrentTextAsync();
+    private void OnCancelReply(object sender, RoutedEventArgs e) { _replyingTo = null; UpdateReplyBanner(); }
+    private void OnLoadOlderClick(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.LoadOlderMessages(id); }
+    private void OnUnpinTopClick(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id && _engine.CurrentPins.Items.Count > 0) _ = _engine.UnpinItemAsync(id, _engine.CurrentPins.Items[0].Ref); }
+    private void OnMute1H(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.MuteConversation(id, 1); }
+    private void OnMute4H(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.MuteConversation(id, 2); }
+    private void OnMute8AM(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.MuteConversation(id, 3); }
+    private void OnMuteForever(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.MuteConversation(id, 4); }
+    private void OnUnmute(object sender, RoutedEventArgs e) { if (_engine?.OpenConversationId is string id) _engine.UnmuteConversation(id); }
+}

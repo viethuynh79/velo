@@ -1,0 +1,30 @@
+# Build outputs & caches
+bin/
+obj/
+out/
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+*.nupkg
+TestResults/
+BenchmarkDotNet.Artifacts/
+
+# Runtime / user data (never commit session cookies, DBs, or logs)
+*.log
+*.dpapi
+*.db
+*.db-shm
+*.db-wal
+*.asar
+ZaloData/
+ZaloRuntime/
+WebView2Data/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

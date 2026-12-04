@@ -1,0 +1,166 @@
+<Application
+    x:Class="Olaz.App.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Telegram Desktop Signature Accent -->
+            <Color x:Key="ZaloBlueColor">#3390EC</Color>
+            <Color x:Key="ZaloBlueHoverColor">#277FD6</Color>
+            <Color x:Key="ZaloBlueSoftColor">#E8F3FD</Color>
+
+            <SolidColorBrush x:Key="ZaloBlueBrush" Color="{StaticResource ZaloBlueColor}" />
+            <SolidColorBrush x:Key="ZaloBlueHoverBrush" Color="{StaticResource ZaloBlueHoverColor}" />
+            <SolidColorBrush x:Key="TgOnlineDotBrush" Color="#4DCD5E" />
+            <SolidColorBrush x:Key="TgDangerBrush" Color="#E53935" />
+
+            <!-- Borderless Telegram Icon Button -->
+            <Style x:Key="TgGhostIconButtonStyle" TargetType="Button">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="36" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="18" />
+            </Style>
+
+            <!-- Borderless Telegram Toggle Icon Button -->
+            <Style x:Key="TgGhostIconToggleStyle" TargetType="ToggleButton">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="36" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="18" />
+            </Style>
+
+            <!-- Sleek Pill Filter / Tab Button -->
+            <Style x:Key="TgChipButtonStyle" TargetType="Button">
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="13" />
+                <Setter Property="Padding" Value="11,4" />
+                <Setter Property="MinHeight" Value="26" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+            </Style>
+
+            <!-- Borderless Dark Rail Button -->
+            <Style x:Key="TgRailButtonStyle" TargetType="Button">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="Width" Value="60" />
+                <Setter Property="Height" Value="54" />
+                <Setter Property="Padding" Value="2,4" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+            </Style>
+
+            <ResourceDictionary.ThemeDictionaries>
+                <!-- Telegram Day Classic -->
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="TgAccentBrush" Color="#3390EC" />
+                    <SolidColorBrush x:Key="TgAccentSoftBrush" Color="#1A3390EC" />
+                    <SolidColorBrush x:Key="TgRailBgBrush" Color="#293A4C" />
+                    <SolidColorBrush x:Key="TgRailHoverBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="TgRailActiveBgBrush" Color="#334C66" />
+                    <SolidColorBrush x:Key="TgRailFgBrush" Color="#9EB4C8" />
+                    <SolidColorBrush x:Key="TgRailActiveFgBrush" Color="#6AB3F3" />
+
+                    <SolidColorBrush x:Key="TgSidebarBgBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgHeaderBgBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgDividerBrush" Color="#E7EBF0" />
+                    <SolidColorBrush x:Key="TgSearchBgBrush" Color="#F1F3F5" />
+                    <SolidColorBrush x:Key="TgRowHoverBrush" Color="#F2F5F8" />
+                    <SolidColorBrush x:Key="TgRowSelectedBrush" Color="#419FD9" />
+                    <SolidColorBrush x:Key="TgRowPinnedBgBrush" Color="#F7F9FB" />
+
+                    <SolidColorBrush x:Key="TgChatCanvasBrush" Color="#DFE8F0" />
+                    <SolidColorBrush x:Key="TgOutBubbleBrush" Color="#EFFDDE" />
+                    <SolidColorBrush x:Key="TgOutBubbleFgBrush" Color="#111827" />
+                    <SolidColorBrush x:Key="TgOutMetaBrush" Color="#53A854" />
+                    <SolidColorBrush x:Key="TgInBubbleBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgInBubbleFgBrush" Color="#111827" />
+                    <SolidColorBrush x:Key="TgInMetaBrush" Color="#8C97A3" />
+                    <SolidColorBrush x:Key="TgBubbleBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="TgDatePillBgBrush" Color="#52263C50" />
+                    <SolidColorBrush x:Key="TgDatePillFgBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgQuoteBgBrush" Color="#163390EC" />
+                    <SolidColorBrush x:Key="TgQuoteOutBgBrush" Color="#184FAE4E" />
+                    <SolidColorBrush x:Key="TgQuoteOutBarBrush" Color="#4FAE4E" />
+                    <SolidColorBrush x:Key="TgHoverToolbarBgBrush" Color="#F2FFFFFF" />
+
+                    <SolidColorBrush x:Key="TgUnreadBadgeBrush" Color="#3390EC" />
+                    <SolidColorBrush x:Key="TgMutedBadgeBrush" Color="#C4C9CC" />
+                    <SolidColorBrush x:Key="TgPrimaryTextBrush" Color="#0F172A" />
+                    <SolidColorBrush x:Key="TgSecondaryTextBrush" Color="#707579" />
+                    <SolidColorBrush x:Key="TgChipBgBrush" Color="#EEF2F6" />
+                    <SolidColorBrush x:Key="TgChipFgBrush" Color="#334155" />
+                    <SolidColorBrush x:Key="TgChipActiveBgBrush" Color="#3390EC" />
+                    <SolidColorBrush x:Key="TgChipActiveFgBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgReactionBgBrush" Color="#F0F4F8" />
+                    <SolidColorBrush x:Key="TgReactionMineBgBrush" Color="#D7ECFF" />
+
+                    <SolidColorBrush x:Key="OlazSurfaceBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="OlazCardBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="OlazPaneBorderBrush" Color="#E7EBF0" />
+                    <SolidColorBrush x:Key="OlazChatBgBrush" Color="#DFE8F0" />
+                </ResourceDictionary>
+
+                <!-- Telegram Night -->
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="TgAccentBrush" Color="#5288C1" />
+                    <SolidColorBrush x:Key="TgAccentSoftBrush" Color="#2664B5EF" />
+                    <SolidColorBrush x:Key="TgRailBgBrush" Color="#0E1621" />
+                    <SolidColorBrush x:Key="TgRailHoverBrush" Color="#1AFFFFFF" />
+                    <SolidColorBrush x:Key="TgRailActiveBgBrush" Color="#1E2C3A" />
+                    <SolidColorBrush x:Key="TgRailFgBrush" Color="#768C9E" />
+                    <SolidColorBrush x:Key="TgRailActiveFgBrush" Color="#6AB3F3" />
+
+                    <SolidColorBrush x:Key="TgSidebarBgBrush" Color="#17212B" />
+                    <SolidColorBrush x:Key="TgHeaderBgBrush" Color="#17212B" />
+                    <SolidColorBrush x:Key="TgDividerBrush" Color="#101921" />
+                    <SolidColorBrush x:Key="TgSearchBgBrush" Color="#242F3D" />
+                    <SolidColorBrush x:Key="TgRowHoverBrush" Color="#202B36" />
+                    <SolidColorBrush x:Key="TgRowSelectedBrush" Color="#2B5278" />
+                    <SolidColorBrush x:Key="TgRowPinnedBgBrush" Color="#1A2530" />
+
+                    <SolidColorBrush x:Key="TgChatCanvasBrush" Color="#0E1621" />
+                    <SolidColorBrush x:Key="TgOutBubbleBrush" Color="#2B5278" />
+                    <SolidColorBrush x:Key="TgOutBubbleFgBrush" Color="#F5F5F5" />
+                    <SolidColorBrush x:Key="TgOutMetaBrush" Color="#7BA6CE" />
+                    <SolidColorBrush x:Key="TgInBubbleBrush" Color="#182533" />
+                    <SolidColorBrush x:Key="TgInBubbleFgBrush" Color="#F5F5F5" />
+                    <SolidColorBrush x:Key="TgInMetaBrush" Color="#6C7F91" />
+                    <SolidColorBrush x:Key="TgBubbleBorderBrush" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="TgDatePillBgBrush" Color="#B3182533" />
+                    <SolidColorBrush x:Key="TgDatePillFgBrush" Color="#E2E8F0" />
+                    <SolidColorBrush x:Key="TgQuoteBgBrush" Color="#2464B5EF" />
+                    <SolidColorBrush x:Key="TgQuoteOutBgBrush" Color="#2464B5EF" />
+                    <SolidColorBrush x:Key="TgQuoteOutBarBrush" Color="#6AB3F3" />
+                    <SolidColorBrush x:Key="TgHoverToolbarBgBrush" Color="#EE1F2E3D" />
+
+                    <SolidColorBrush x:Key="TgUnreadBadgeBrush" Color="#5288C1" />
+                    <SolidColorBrush x:Key="TgMutedBadgeBrush" Color="#3E546A" />
+                    <SolidColorBrush x:Key="TgPrimaryTextBrush" Color="#F5F5F5" />
+                    <SolidColorBrush x:Key="TgSecondaryTextBrush" Color="#7F91A4" />
+                    <SolidColorBrush x:Key="TgChipBgBrush" Color="#242F3D" />
+                    <SolidColorBrush x:Key="TgChipFgBrush" Color="#B8C7D6" />
+                    <SolidColorBrush x:Key="TgChipActiveBgBrush" Color="#2B5278" />
+                    <SolidColorBrush x:Key="TgChipActiveFgBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TgReactionBgBrush" Color="#202F3E" />
+                    <SolidColorBrush x:Key="TgReactionMineBgBrush" Color="#2B5278" />
+
+                    <SolidColorBrush x:Key="OlazSurfaceBrush" Color="#17212B" />
+                    <SolidColorBrush x:Key="OlazCardBrush" Color="#17212B" />
+                    <SolidColorBrush x:Key="OlazPaneBorderBrush" Color="#101921" />
+                    <SolidColorBrush x:Key="OlazChatBgBrush" Color="#0E1621" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

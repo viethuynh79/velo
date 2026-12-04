@@ -1,0 +1,168 @@
+<UserControl
+    x:Class="Olaz.App.Views.LoginView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Background="{ThemeResource TgSidebarBgBrush}" Padding="32">
+        <!-- Subtle overflow menu (tucks Debug away cleanly like Telegram Desktop) -->
+        <Button
+            Style="{StaticResource TgGhostIconButtonStyle}"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Top"
+            ToolTipService.ToolTip="Tùy chọn nâng cao">
+            <FontIcon Glyph="&#xE712;" FontSize="16" />
+            <Button.Flyout>
+                <MenuFlyout>
+                    <MenuFlyoutItem Text="Làm mới mã QR" Click="OnRefreshClick">
+                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72C;" /></MenuFlyoutItem.Icon>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutItem Text="Mở trình kết xuất (Debug)" Click="OnOpenDebugClick">
+                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEBE8;" /></MenuFlyoutItem.Icon>
+                    </MenuFlyoutItem>
+                </MenuFlyout>
+            </Button.Flyout>
+        </Button>
+
+        <StackPanel
+            MaxWidth="400"
+            Spacing="18"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center">
+
+            <InfoBar
+                x:Name="NoticeBar"
+                IsOpen="False"
+                IsClosable="True"
+                Severity="Warning"
+                Title="Phiên đăng nhập đã kết thúc" />
+
+            <!-- Crisp Telegram-style Centered QR Block -->
+            <StackPanel Spacing="18" HorizontalAlignment="Center">
+                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                    <Border Width="56" Height="56" CornerRadius="16" Background="#000000" HorizontalAlignment="Center">
+                        <Image Source="ms-appx:///Resources/Velo/VeloIcon.png" Stretch="UniformToFill" />
+                    </Border>
+                    <TextBlock
+                        Text="Đăng nhập Velo bằng mã QR"
+                        FontSize="21"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TgPrimaryTextBrush}"
+                        HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <!-- QR2 badge -->
+                <Border
+                    x:Name="SecondQrBadge"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    CornerRadius="12"
+                    Background="{ThemeResource TgAccentSoftBrush}"
+                    HorizontalAlignment="Center">
+                    <TextBlock
+                        Text="Bước 2/2: Quét lại mã QR mới để xác nhận liên kết thiết bị"
+                        FontSize="12"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TgAccentBrush}"
+                        TextWrapping="Wrap"
+                        TextAlignment="Center" />
+                </Border>
+
+                <!-- Pure Rounded QR Frame -->
+                <Border
+                    x:Name="QrContainer"
+                    Width="244"
+                    Height="244"
+                    Padding="14"
+                    CornerRadius="18"
+                    Background="White"
+                    BorderBrush="{ThemeResource TgDividerBrush}"
+                    BorderThickness="1"
+                    HorizontalAlignment="Center">
+                    <Grid>
+                        <Image x:Name="QrImage" Stretch="Uniform" />
+
+                        <ProgressRing
+                            x:Name="LoadingRing"
+                            Width="36"
+                            Height="36"
+                            IsActive="True"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+
+                        <Grid
+                            x:Name="ExpiredOverlay"
+                            Visibility="Collapsed"
+                            Background="#ECFFFFFF"
+                            CornerRadius="12">
+                            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
+                                <TextBlock
+                                    Text="Mã QR đã hết hạn"
+                                    Foreground="#1E293B"
+                                    FontWeight="SemiBold"
+                                    HorizontalAlignment="Center" />
+                                <Button
+                                    Content="Tạo mã mới"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    CornerRadius="10"
+                                    Click="OnRefreshClick" />
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+                </Border>
+
+                <!-- Waiting Confirm on Phone -->
+                <StackPanel
+                    x:Name="ConfirmPanel"
+                    Visibility="Collapsed"
+                    Spacing="12"
+                    HorizontalAlignment="Center">
+                    <PersonPicture x:Name="ConfirmAvatar" Width="80" Height="80" />
+                    <TextBlock
+                        x:Name="ConfirmName"
+                        FontSize="18"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TgPrimaryTextBrush}"
+                        HorizontalAlignment="Center" />
+                    <TextBlock
+                        Text="Nhấn “Đăng nhập” trên điện thoại để hoàn tất"
+                        Foreground="{ThemeResource TgSecondaryTextBrush}"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap" />
+                    <ProgressRing IsActive="True" Width="26" Height="26" />
+                </StackPanel>
+
+                <!-- Concise Telegram-style numbered steps -->
+                <StackPanel Spacing="6" HorizontalAlignment="Center" MaxWidth="320">
+                    <TextBlock
+                        x:Name="InstructionText"
+                        Text="1. Mở ứng dụng Zalo trên điện thoại&#x0a;2. Chọn biểu tượng Quét QR ở góc trên&#x0a;3. Hướng camera vào mã QR này để đăng nhập"
+                        FontSize="13"
+                        LineHeight="21"
+                        Foreground="{ThemeResource TgSecondaryTextBrush}"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+
+                <InfoBar
+                    x:Name="ErrorBar"
+                    IsOpen="False"
+                    IsClosable="False"
+                    Severity="Error" />
+
+                <Button
+                    Content="Tạo lại mã QR"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Foreground="{ThemeResource TgAccentBrush}"
+                    FontWeight="SemiBold"
+                    HorizontalAlignment="Center"
+                    Click="OnRefreshClick" />
+
+                <TextBlock
+                    x:Name="VersionText"
+                    FontSize="11"
+                    Foreground="{ThemeResource TgSecondaryTextBrush}"
+                    Opacity="0.65"
+                    HorizontalAlignment="Center" />
+            </StackPanel>
+        </StackPanel>
+    </Grid>
+</UserControl>
