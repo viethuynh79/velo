@@ -22,6 +22,11 @@ public static class ImageCacheHelper
     private static readonly Queue<string> DecodedOrder = new();
     private static readonly ConcurrentDictionary<string, byte[]> RawBytes = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Task<byte[]?>> InFlight = new(StringComparer.Ordinal);
+    private static long _hits;
+    private static long _misses;
+
+    public static (long Hits, long Misses, int DecodedEntries) GetStats() =>
+        (Interlocked.Read(ref _hits), Interlocked.Read(ref _misses), DecodedCache.Count);
 
     private static string CacheKey(string url, int decodePixelWidth) =>
         decodePixelWidth > 0 ? $"{decodePixelWidth}|{url}" : url;
@@ -32,7 +37,12 @@ public static class ImageCacheHelper
     public static ImageSource? TryGetCached(string? url, int decodePixelWidth = 0)
     {
         if (string.IsNullOrWhiteSpace(url)) return null;
-        return DecodedCache.TryGetValue(CacheKey(url, decodePixelWidth), out var src) ? src : null;
+        if (DecodedCache.TryGetValue(CacheKey(url, decodePixelWidth), out var src))
+        {
+            Interlocked.Increment(ref _hits);
+            return src;
+        }
+        return null;
     }
 
     public static async Task<ImageSource?> FromBytesAsync(byte[] bytes, bool isSvg = false, int decodePixelWidth = 0)
@@ -70,7 +80,11 @@ public static class ImageCacheHelper
 
         var key = CacheKey(url, decodePixelWidth);
         if (DecodedCache.TryGetValue(key, out var hit))
+        {
+            Interlocked.Increment(ref _hits);
             return hit;
+        }
+        Interlocked.Increment(ref _misses);
 
         byte[]? bytes = null;
         var isSvg = url.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);

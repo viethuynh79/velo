@@ -227,4 +227,60 @@ public class BridgeAndModelTests
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
+
+    [Fact]
+    public void ConversationActionsState_PreservesPinOrderAndOptimisticPinning()
+    {
+        var actions = new ConversationActionsState();
+        actions.Apply(new Dictionary<string, object?>
+        {
+            ["flags"] = new Dictionary<string, object?>
+            {
+                ["cloud"] = (int)ConversationActionFlags.Pinned,
+                ["vip"] = (int)ConversationActionFlags.Pinned,
+                ["other"] = (int)ConversationActionFlags.UnreadMark
+            },
+            ["pinnedIds"] = new List<object?> { "vip", "cloud" },
+            ["pinPriorities"] = new Dictionary<string, object?>
+            {
+                ["vip"] = 200L,
+                ["cloud"] = 100L
+            }
+        });
+
+        Assert.True(actions.IsPinned("cloud"));
+        Assert.True(actions.IsPinned("vip"));
+        Assert.False(actions.IsPinned("other"));
+        Assert.Equal(0, actions.GetPinRank("vip"));
+        Assert.Equal(1, actions.GetPinRank("cloud"));
+        Assert.Equal(int.MaxValue, actions.GetPinRank("other"));
+
+        var now = DateTimeOffset.UtcNow;
+        var convs = new List<ConversationSummary>
+        {
+            new("newest", false, "Newest", null, false, 0, 0, new ConversationPreview("Hi", now, false)),
+            new("cloud", false, "Cloud", null, false, 0, 0, new ConversationPreview("Note", now.AddHours(-2), true)),
+            new("vip", false, "VIP", null, false, 0, 0, new ConversationPreview("Old", now.AddHours(-5), false))
+        };
+
+        var ordered = convs
+            .OrderByDescending(c => c.Pinned || actions.IsPinned(c.Id))
+            .ThenBy(c => (c.Pinned || actions.IsPinned(c.Id)) ? actions.GetPinRank(c.Id) : int.MaxValue)
+            .ThenByDescending(c => (c.Pinned || actions.IsPinned(c.Id)) ? actions.GetPinPriority(c.Id) : long.MinValue)
+            .ThenByDescending(c => c.Preview?.Date ?? DateTimeOffset.MinValue)
+            .Select(c => c.Id)
+            .ToArray();
+
+        Assert.Equal(["vip", "cloud", "newest"], ordered);
+
+        // Optimistic pin pushes newly pinned conversation to very top (rank 0)
+        actions.SetOptimisticPin("newest", true);
+        Assert.Equal(0, actions.GetPinRank("newest"));
+        Assert.True(actions.GetPinPriority("newest") > actions.GetPinPriority("vip"));
+
+        // Optimistic unpin removes it cleanly
+        actions.SetOptimisticPin("vip", false);
+        Assert.False(actions.IsPinned("vip"));
+        Assert.Equal(int.MaxValue, actions.GetPinRank("vip"));
+    }
 }

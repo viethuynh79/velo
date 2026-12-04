@@ -31,6 +31,25 @@
 
             <MenuFlyoutSeparator />
 
+            <!-- Performance & Animation (FPS Budget + Profiler) -->
+            <StackPanel Spacing="10">
+                <TextBlock Text="Hiệu năng &amp; Animation (GPU / FPS)" FontWeight="SemiBold" FontSize="15" />
+                <ComboBox x:Name="MotionPresetCombo" Header="Chế độ chuyển động &amp; giới hạn FPS" HorizontalAlignment="Stretch" SelectionChanged="OnMotionPresetChanged">
+                    <ComboBoxItem Content="Mượt tối đa (60/120 FPS · GPU Spring)" Tag="Smooth60" />
+                    <ComboBoxItem Content="Cân bằng (30 FPS · Tiết kiệm CPU)" Tag="Balanced30" />
+                    <ComboBoxItem Content="Siêu nhẹ (15 FPS · Giảm chuyển động)" Tag="Lite15" />
+                </ComboBox>
+                <ToggleSwitch x:Name="PerfHudToggle" Header="Hiển thị thanh đo hiệu năng (FPS / Frame ms · Ctrl+Shift+P)" Toggled="OnPerfHudToggled" />
+                <TextBlock
+                    x:Name="PerfStatsText"
+                    FontFamily="Consolas"
+                    FontSize="11.5"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap" />
+            </StackPanel>
+
+            <MenuFlyoutSeparator />
+
             <!-- Notifications -->
             <StackPanel Spacing="8">
                 <TextBlock Text="Thông báo" FontWeight="SemiBold" FontSize="15" />

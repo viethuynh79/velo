@@ -75,18 +75,83 @@
   const { safe, str, scrubErr, isGroupId, meNow, nameOf, absUrl, parseJSON, waitFor, convOf } = core;
   const diag = (s) => core.diag('msg-actions: ' + s);
   const post = (pins) => { try { window.webkit.messageHandlers.zstate.postMessage({ page: 'main', pins }); } catch {} };
-  const mod = (id) => { try { const m = window.__zaloRequire && window.__zaloRequire.c[id]; return m ? m.exports : null; } catch { return null; } };
+  const mod = (id) => {
+    try {
+      const r = window.__zaloRequire;
+      if (!r) return null;
+      if (r.c && r.c[id] && r.c[id].exports) return r.c[id].exports;
+      if (r.m && r.m[id]) return r(id);
+      return null;
+    } catch { return null; }
+  };
   const fn = (o, k) => !!o && typeof o[k] === 'function';
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const withTimeout = (p, ms) => Promise.race([Promise.resolve(p), sleep(ms).then(() => { throw new Error('timeout'); })]);
   const isTimeout = (e) => !!e && e.message === 'timeout';
   const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 
-  // ---- official modules (by id, checked by shape) ----
-  const PRED_KEYS = ['u', 'O', 'h', 'E', 'G', 'S', 'cb', 'db', 'P', 'o', 'r', 's', 'F', 'l', 'I', 'R'];
-  const pred = () => { const p = mod('dm9D'); return p && PRED_KEYS.every((k) => fn(p, k)) ? p : null; };
-  const consts = () => { const c = mod('1pet'); return c && c.MSG_TOPIC !== undefined && c.CONVERSATION_TYPE ? c : null; };
-  const cfg = () => safe(() => mod('NDmK').default, null) || {};
+  // ---- official modules (by id with lazy require + resilient shape fallbacks across Zalo PC versions) ----
+  let cachedDel = null, cachedFlow = null, cachedConsts = null;
+  const scanFallback = () => {
+    const r = window.__zaloRequire;
+    if (!r || typeof window.__zaloEachExport !== 'function') return;
+    safe(() => window.__zaloEachExport(r, (ex) => {
+      if (!ex || (typeof ex !== 'object' && typeof ex !== 'function') || ex === window.$capp) return;
+      try {
+        if (!cachedConsts && ex.MSG_TOPIC !== undefined && ex.CONVERSATION_TYPE) cachedConsts = ex;
+        for (const o of [ex, ex.default, ex.a]) {
+          if (!o || typeof o !== 'object') continue;
+          if (!cachedDel && fn(o, 'deleteMsgs') && fn(o, 'deleteMsgsNotUndo')) cachedDel = o;
+        }
+        if (!cachedFlow && fn(ex, 'a') && fn(ex, 'b') && fn(ex, 'c') && fn(ex, 'd')) {
+          const s = String(ex.c) + String(ex.d);
+          if (s.includes('startDeleteNow') && s.includes('undoDeleteMsgs')) cachedFlow = ex;
+        }
+      } catch {}
+    }), null);
+  };
+  const consts = () => {
+    const c = mod('1pet');
+    if (c && c.MSG_TOPIC !== undefined && c.CONVERSATION_TYPE) return (cachedConsts = c);
+    if (!cachedConsts) scanFallback();
+    return cachedConsts;
+  };
+  const delService = () => {
+    const d = safe(() => mod('smi1').a, null);
+    if (fn(d, 'deleteMsgs') || fn(d, 'deleteMsgsNotUndo')) return (cachedDel = d);
+    if (!cachedDel) scanFallback();
+    return cachedDel;
+  };
+  const delFlow = () => {
+    const f = mod('m89U');
+    if (fn(f, 'a') && fn(f, 'd')) return (cachedFlow = f);
+    if (!cachedFlow) scanFallback();
+    return cachedFlow;
+  };
+  const pred = () => {
+    const raw = mod('dm9D');
+    const C = consts() || {};
+    const call = (k, e, fb) => (raw && fn(raw, k) ? !!raw[k](e) : !!fb(e));
+    return {
+      u: (e) => call('u', e, (x) => !x || x.msgType === C.MSG_UNDO || x.msgType === C.MSG_DEL_EVERYONE || x.status === C.MSG_FAIL),
+      O: (e) => call('O', e, (x) => !!x && x.status === C.MSG_LOCAL),
+      h: (e) => call('h', e, (x) => !!x && x.msgType === C.MSG_CONTACT && x.message && /misscall|receivecall|calltime|calling/i.test(String(x.message.action || ''))),
+      E: (e) => call('E', e, (x) => !!x && x.msgType === C.MSG_OA),
+      G: (e) => call('G', e, (x) => !x || x.msgType === C.MSG_OA || x.msgType === C.MSG_UNDO || x.msgType === C.MSG_DEL_EVERYONE || x.status === C.MSG_LOCAL || x.status === C.MSG_FAIL),
+      S: (e) => call('S', e, (x) => !!x && x.msgType === C.MSG_CONTACT && x.message && x.message.action === 'recommened.stickerset'),
+      cb: (e) => call('cb', e, (x) => !!x && (x.msgType === C.MSG_ZINSTANT || x.msgType === C.MSG_ZINSTANT_V2 || x.msgType === C.MSG_ZINSTANT_OLD)),
+      db: (e) => call('db', e, () => false),
+      P: (e) => call('P', e, (x) => !!x && !!x.staredDttm),
+      o: (e) => call('o', e, (x) => !!x && x.status === C.MSG_FAIL),
+      r: (e) => call('r', e, (x) => !!x && x.msgType === C.MSG_PHOTO_GROUP),
+      s: (e) => call('s', e, (x) => !!x && x.msgType === C.MSG_STICKER_GROUP),
+      F: (e) => call('F', e, (x) => !!x && x.msgType === C.MSG_STICKER_GROUP && Array.isArray(x.message) && x.message.length === 1),
+      l: (e) => call('l', e, (x) => !!x && (x.e2eeStatus === C.MSG_E2EE_FAILED || x.e2eeStatus === C.MSG_E2EE_PENDING)),
+      I: (e) => call('I', e, () => false),
+      R: (e) => call('R', e, (x) => !!x && (x.msgType === C.MSG_STICKER || x.msgType === C.MSG_STICKER_2)),
+    };
+  };
+  const cfg = () => safe(() => mod('NDmK').default, null) || (core.S && core.S.cfg) || {};
   const lang = (key, args) => safe(() => { const l = mod('c51z').default; return args ? l.trans(key, args) : l.str(key); }, '') || '';
   const timeNow = () => num(safe(() => mod('bUXd').default.getTimeNow(), 0)) || Date.now();
   // Official strings (lang_vi.json) for when the string table is not reachable.
@@ -224,6 +289,7 @@
     const want = String(id || '');
     if (!conv || !want) return null;
     const [base, index] = want.includes('#') ? want.split('#') : [null, null];
+    let fallbackMatch = null;
     for (const m of conv.messages || []) {
       if (!m) continue;
       if (m.msgType === C.MSG_PHOTO_GROUP && Array.isArray(m.message)) {
@@ -233,12 +299,14 @@
           if (!child) continue;
           const photo = albumPhoto(C, m, child);
           if ((base !== null && base === groupId && Number(index) === i) || (rowIdOf(photo) === want && want !== groupId)) return photo;
+          if (!fallbackMatch && (String(child.msgId ?? '') === want || String(child.cliMsgId ?? '') === want)) fallbackMatch = photo;
         }
         continue;
       }
       if (rowIdOf(m) === want) return m;
+      if (!fallbackMatch && (String(m.msgId ?? '') === want || String(m.cliMsgId ?? '') === want)) fallbackMatch = m;
     }
-    return null;
+    return fallbackMatch;
   };
   // Resolves services and the row's official message; a string = the status to answer with.
   const subject = async (convId, msgId) => {
@@ -334,9 +402,9 @@
   const deleteForMe = (convId, msgId, confirmed) => scoped(convId, async () => {
     convId = String(convId);
     const s = await subject(convId, msgId);
-    if (typeof s === 'string') return answerFor(s);
+    if (typeof s === 'string') { diag('deleteForMe subject=' + s); return answerFor(s); }
     const { P, C, raw, menu } = s;
-    if (!menu.delete) return { status: 'invalid', text: T('STR_DELETE_MSGS_F') };
+    if (!menu.delete) { diag('deleteForMe menu.delete empty'); return { status: 'invalid', text: T('STR_DELETE_MSGS_F') }; }
     // A single-sticker group is deleted through its sticker, as the official item does.
     const target = P.F(raw) && raw.message[0] ? raw.message[0] : raw;
     const mine = String(target.fromUid) === '0' || String(target.fromUid) === meNow();
@@ -344,37 +412,55 @@
       return { status: 'confirm', title: T('STR_POPUP_DELETE_MSG_TITLE'), message: T('STR_POPUP_DELETE_MSG_DES'),
         ok: T('STR_POPUP_DELETE_MSG_BT_DEL'), cancel: T('STR_POPUP_DELETE_MSG_BT_CLOSE') };
     }
-    const del = safe(() => mod('smi1').a, null), flow = mod('m89U');
-    if (!fn(del, 'deleteMsgs') || !fn(flow, 'a')) return { status: 'not-ready' };
+    const del = delService(), flow = delFlow();
+    if (!del || (!fn(del, 'deleteMsgs') && !fn(del, 'deleteMsgsNotUndo'))) {
+      diag('deleteForMe not-ready: del=' + !!del + ' flow=' + !!flow);
+      return { status: 'not-ready', text: T('STR_DELETE_MSGS_F') };
+    }
+    const applyDeleted = (msgsDel) => {
+      try { if (flow && fn(flow, 'a')) flow.a(msgsDel); } catch (e) { diag('delete flow.a ' + scrubErr(e)); }
+      cleanPreview(C, target);
+    };
     const msgs = [target];
     safe(() => mod('Yxx+').default.disableGroupPhotoSkeleton(target), null);
     try {
       const undo = cfg().undo_delete;
-      if (!(undo && undo.enable)) {
-        flow.a(await withTimeout(del.deleteMsgsNotUndo(convId, msgs, false), 30000));
-        cleanPreview(C, target);
+      if (!(undo && undo.enable) || !fn(del, 'deleteMsgs')) {
+        const res = await withTimeout(del.deleteMsgsNotUndo(convId, msgs, false), 30000);
+        applyDeleted(res);
         return { status: 'done' };
       }
       const o = await withTimeout(del.deleteMsgs(convId, msgs), 30000);
       if (o && o.ok) {
         const { id, msgsDel, canUndoMsgs = [], expireAt = 0 } = o.value || {};
-        flow.a(msgsDel);
-        cleanPreview(C, target);
+        applyDeleted(msgsDel);
         if (!canUndoMsgs.length || id === undefined || id === null) return { status: 'done' };
         undoIds.set(String(id), id);
         if (undoIds.size > 20) undoIds.delete(undoIds.keys().next().value);
         return { status: 'done', undo: { id: String(id), count: canUndoMsgs.length, ms: Math.max(0, Math.round(num(expireAt) - performance.now())) } };
       }
       if (o && o.error && o.error.name === 'CreateBackupFailed') {
-        flow.a(o.error.msgsDel || []);
-        cleanPreview(C, target);
+        applyDeleted(o.error.msgsDel || []);
         return { status: 'done' };
       }
-      diag('delete ' + scrubErr(o && o.error && o.error.name));
+      // Fallback: if undo-delete backup/lock fails on desktop runtime, fall back cleanly to direct deleteMsgsNotUndo.
+      diag('delete undo-path failed (' + scrubErr(o && o.error && o.error.name) + '), trying direct deleteMsgsNotUndo');
+      if (fn(del, 'deleteMsgsNotUndo')) {
+        const directRes = await withTimeout(del.deleteMsgsNotUndo(convId, msgs, false), 30000);
+        applyDeleted(directRes);
+        return { status: 'done' };
+      }
       return { status: 'error', text: T('STR_DELETE_MSGS_F') };
     } catch (e) {
       if (isTimeout(e)) return { status: 'pending' };
       diag('delete ' + scrubErr(e));
+      if (fn(del, 'deleteMsgsNotUndo')) {
+        try {
+          const directRes = await withTimeout(del.deleteMsgsNotUndo(convId, msgs, false), 30000);
+          applyDeleted(directRes);
+          return { status: 'done' };
+        } catch (e2) { diag('delete fallback ' + scrubErr(e2)); }
+      }
       return { status: 'error', text: T('STR_DELETE_MSGS_F') };
     }
   });
@@ -384,7 +470,8 @@
     if (key === undefined) return { status: 'invalid', text: T('STR_UNDO_DELETE_MSGS_F') };
     undoIds.delete(String(id));
     try {
-      const ok = await withTimeout(Promise.resolve(mod('m89U').d(key)), 20000);
+      const flow = delFlow();
+      const ok = await withTimeout(Promise.resolve(flow && flow.d(key)), 20000);
       return ok ? { status: 'done' } : { status: 'error', text: T('STR_UNDO_DELETE_MSGS_F') };
     } catch (e) {
       diag('undo delete ' + scrubErr(e));
@@ -396,7 +483,7 @@
     const key = undoIds.get(String(id));
     if (key === undefined) return false;
     undoIds.delete(String(id));
-    safe(() => mod('m89U').c(key), null);
+    safe(() => { const flow = delFlow(); if (flow && fn(flow, 'c')) flow.c(key); }, null);
     return true;
   };
   // The snackbar timed out: nothing more happens officially.

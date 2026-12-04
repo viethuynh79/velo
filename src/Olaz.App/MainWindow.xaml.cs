@@ -28,11 +28,21 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
 
-        // Zero-overhead solid Telegram canvas by default (Mica/Acrylic still selectable in Settings)
-        ApplyBackdrop("None");
+        // Restore saved appearance & FPS budget preferences
+        ApplyBackdrop(FrameRateBudget.SavedBackdrop);
+        ApplyTheme(FrameRateBudget.SavedTheme switch
+        {
+            "Light" => ElementTheme.Light,
+            "Dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default
+        });
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         ConfigureWindowChrome();
+
+        UiPerfMonitor.HudSummaryUpdated += OnPerfHudUpdated;
+        FrameRateBudget.Changed += SyncPerfHudVisibility;
+        SyncPerfHudVisibility();
 
         _engine = new ZaloEngine(DispatcherQueue);
         _engine.AttachHostContainer(HeadlessHostPanel);
@@ -85,6 +95,9 @@ public sealed partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            UiPerfMonitor.SetHudSampling(false);
+            UiPerfMonitor.HudSummaryUpdated -= OnPerfHudUpdated;
+            FrameRateBudget.Changed -= SyncPerfHudVisibility;
             _debugWindow?.Close();
             _engine.Dispose();
         };
@@ -114,6 +127,7 @@ public sealed partial class MainWindow : Window
     private void ApplyBackdrop(string kind)
     {
         _currentBackdrop = kind;
+        FrameRateBudget.SetAppearance(backdrop: kind);
         SystemBackdrop = kind switch
         {
             "MicaAlt" => new MicaBackdrop { Kind = MicaKind.BaseAlt },
@@ -127,6 +141,32 @@ public sealed partial class MainWindow : Window
     {
         _currentTheme = theme;
         RootGrid.RequestedTheme = theme;
+        FrameRateBudget.SetAppearance(theme: theme switch
+        {
+            ElementTheme.Light => "Light",
+            ElementTheme.Dark => "Dark",
+            _ => "Default"
+        });
+    }
+
+    private void SyncPerfHudVisibility()
+    {
+        var show = FrameRateBudget.ShowPerfHud;
+        UiPerfMonitor.SetHudSampling(show);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            PerfHudPill.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (show) PerfHudText.Text = UiPerfMonitor.FormatSummary();
+        });
+    }
+
+    private void OnPerfHudUpdated(string summary)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (PerfHudPill.Visibility == Visibility.Visible)
+                PerfHudText.Text = summary;
+        });
     }
 
     private void ToggleLightDarkTheme()
@@ -288,5 +328,12 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnTogglePerfHudShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        FrameRateBudget.SetShowPerfHud(!FrameRateBudget.ShowPerfHud);
+    }
+
     private async void OnUndoDeleteClick(object sender, RoutedEventArgs e) => await _engine.UndoDeleteAsync();
+    private void OnCommitDeleteClick(object sender, RoutedEventArgs e) => _engine.CommitDeleteUndo();
 }

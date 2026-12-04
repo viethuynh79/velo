@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
@@ -48,14 +49,16 @@ public sealed partial class ChatView : UserControl
     private Window? _hostWindow;
     private ChatMessage? _replyingTo;
     private readonly List<MessageMention> _pendingMentions = [];
-    private readonly ObservableCollection<TimelineEntry> _timeline = [];
+    private ObservableCollection<TimelineEntry> _timeline = [];
     private readonly TimelineElementFactory _timelineFactory = new();
+    private FrameThrottler? _scrollFabThrottler;
     private string _sharedKind = "images";
     private string? _lastRenderedConvId;
     private int _lastRenderedCount;
     private string _baseSubtitle = "";
     private bool _fabShown;
     private string? _animateNewMessageKey;
+    private double _bubbleMaxWidth = 520;
 
     private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
     private static readonly SolidColorBrush WhiteBrush = new(Colors.White);
@@ -85,10 +88,21 @@ public sealed partial class ChatView : UserControl
         };
     }
 
+    public void ApplyResponsiveWidth(double windowWidth)
+    {
+        _bubbleMaxWidth = windowWidth < 900 ? 380 : windowWidth < 1200 ? 460 : 540;
+        if (windowWidth < 940 && InspectorPane.Visibility == Visibility.Visible)
+        {
+            InspectorToggle.IsChecked = false;
+            TelegramMotion.SlideOutToRight(InspectorPane, () => InspectorColumn.Width = new GridLength(0));
+        }
+    }
+
     public void Bind(ZaloEngine engine, Window hostWindow)
     {
         _engine = engine;
         _hostWindow = hostWindow;
+        _scrollFabThrottler = new FrameThrottler(DispatcherQueue, () => FrameRateBudget.ScrollObserveMs, UpdateFabFromScroll);
 
         engine.ConversationExtrasChanged += RefreshHeaderLabel;
         engine.NotificationsChanged += RefreshHeaderMuteIcon;
@@ -255,6 +269,7 @@ public sealed partial class ChatView : UserControl
     private void SyncTimeline(bool forceScrollBottom, bool animateConversationSwitch)
     {
         if (_engine is null) return;
+        var perfStart = Stopwatch.GetTimestamp();
         var convId = _engine.OpenConversationId;
         if (string.IsNullOrEmpty(convId)) return;
 
@@ -304,9 +319,9 @@ public sealed partial class ChatView : UserControl
 
         if (switchingConv)
         {
-            // Switching conversations: replace cleanly in one pass (ItemsRepeater only builds ~14 visible items!)
-            _timeline.Clear();
-            foreach (var item in next) _timeline.Add(item);
+            // Single atomic ItemsSource swap = 1 layout pass instead of N+1 CollectionChanged notifications!
+            _timeline = new ObservableCollection<TimelineEntry>(next);
+            MessagesRepeater.ItemsSource = _timeline;
         }
         else
         {
@@ -328,8 +343,10 @@ public sealed partial class ChatView : UserControl
                 _timeline.RemoveAt(_timeline.Count - 1);
         }
 
+        UiPerfMonitor.RecordTimelineSync(perfStart, next.Count);
+
         if (animateConversationSwitch)
-            TelegramMotion.FadeSlideIn(TimelineHost, offsetX: 12f, offsetY: 0f, durationMs: 155);
+            TelegramMotion.FadeSlideIn(TimelineHost, offsetX: 12f, offsetY: 0f, durationMs: 160);
 
         if (forceScrollBottom)
         {
@@ -365,11 +382,14 @@ public sealed partial class ChatView : UserControl
 
         slot.Children.Add(built);
 
-        // Smooth Telegram pop-in animation for newly arriving / sent messages!
+        // Directional Telegram pop-in animation for newly arriving / sent messages!
         if (_animateNewMessageKey == entry.Key)
         {
             _animateNewMessageKey = null;
-            TelegramMotion.FadeSlideIn(built, offsetX: 0f, offsetY: 12f, durationMs: 165);
+            if (entry.Message is { } arrived)
+                TelegramMotion.BubblePopIn(built, arrived.IsMine);
+            else
+                TelegramMotion.FadeSlideIn(built, offsetX: 0f, offsetY: 10f, durationMs: 165);
         }
     }
 
@@ -457,7 +477,7 @@ public sealed partial class ChatView : UserControl
             }
         }
 
-        var bubbleColumn = new StackPanel { MaxWidth = 520, Spacing = 3 };
+        var bubbleColumn = new StackPanel { MaxWidth = _bubbleMaxWidth, Spacing = 3 };
 
         var isSticker = msg.KindType == MessageKindType.Sticker;
         var isVisualMediaOnly = msg.KindType is MessageKindType.Photo or MessageKindType.Gif or MessageKindType.Video
@@ -504,7 +524,7 @@ public sealed partial class ChatView : UserControl
         }
 
         var metaText = BuildCompactMeta(msg);
-        bubbleContent.Children.Add(BuildMessageBody(msg, bubbleFg, metaText, isVisualMediaOnly));
+        bubbleContent.Children.Add(BuildMessageBody(msg, bubbleFg, metaText, isVisualMediaOnly, outerRow));
 
         if (!isVisualMediaOnly)
         {
@@ -551,11 +571,19 @@ public sealed partial class ChatView : UserControl
             Child = bubbleContent
         };
 
-        // Lazy context menu (allocated ONLY on right-click — cuts per-bubble visual cost dramatically!)
+        // Lazy context menu on right-click (also handles ContextRequested for keyboard Menu key & bubbles)
         bubble.RightTapped += (_, e) =>
         {
             e.Handled = true;
-            BuildMessageContextFlyout(msg).ShowAt(bubble, e.GetPosition(bubble));
+            BuildMessageContextFlyout(msg, outerRow).ShowAt(bubble, e.GetPosition(bubble));
+        };
+        bubble.ContextRequested += (_, e) =>
+        {
+            e.Handled = true;
+            if (e.TryGetPosition(bubble, out var pt))
+                BuildMessageContextFlyout(msg, outerRow).ShowAt(bubble, pt);
+            else
+                BuildMessageContextFlyout(msg, outerRow).ShowAt(bubble);
         };
 
         bubble.DoubleTapped += (_, _) =>
@@ -590,7 +618,11 @@ public sealed partial class ChatView : UserControl
                     Background = chipBg
                 };
                 var emoji = r.Emoji;
-                btn.Click += (_, _) => _engine?.ReactToMessage(msg.ConversationId, msg.Id, emoji);
+                btn.Click += (_, _) =>
+                {
+                    TelegramMotion.PulseTap(btn, 0.88f);
+                    _engine?.ReactToMessage(msg.ConversationId, msg.Id, emoji);
+                };
                 rxPanel.Children.Add(btn);
             }
             bubbleColumn.Children.Add(rxPanel);
@@ -604,14 +636,14 @@ public sealed partial class ChatView : UserControl
         {
             if (lazyHoverPill is null)
             {
-                lazyHoverPill = BuildHoverActionPill(msg);
+                lazyHoverPill = BuildHoverActionPill(msg, outerRow);
                 lazyHoverPill.Opacity = 0;
                 lazyHoverPill.VerticalAlignment = VerticalAlignment.Center;
                 if (isMine) alignStack.Children.Insert(0, lazyHoverPill);
                 else alignStack.Children.Add(lazyHoverPill);
             }
             lazyHoverPill.IsHitTestVisible = true;
-            TelegramMotion.FadeTo(lazyHoverPill, 1f, 100);
+            TelegramMotion.FadeTo(lazyHoverPill, 1f, 95);
         };
         outerRow.PointerExited += (_, _) =>
         {
@@ -626,7 +658,7 @@ public sealed partial class ChatView : UserControl
         return outerRow;
     }
 
-    private Border BuildHoverActionPill(ChatMessage msg)
+    private Border BuildHoverActionPill(ChatMessage msg, UIElement rowVisual)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1 };
 
@@ -643,7 +675,7 @@ public sealed partial class ChatView : UserControl
         ToolTipService.SetToolTip(heartBtn, "Thả tim");
         heartBtn.Click += (_, _) =>
         {
-            TelegramMotion.PulseTap(heartBtn);
+            TelegramMotion.PulseTap(heartBtn, 0.84f);
             _engine?.ReactToMessage(msg.ConversationId, msg.Id, "❤️");
         };
 
@@ -660,9 +692,27 @@ public sealed partial class ChatView : UserControl
         ToolTipService.SetToolTip(replyBtn, "Trả lời");
         replyBtn.Click += (_, _) =>
         {
+            TelegramMotion.PulseTap(replyBtn, 0.88f);
             _replyingTo = msg;
             UpdateReplyBanner();
             ComposerInput.Focus(FocusState.Programmatic);
+        };
+
+        var delBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE74D", FontSize = 12, Foreground = AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush") },
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Background = TransparentBrush,
+            BorderThickness = new Thickness(0)
+        };
+        ToolTipService.SetToolTip(delBtn, "Xóa tin nhắn");
+        delBtn.Click += async (_, _) =>
+        {
+            TelegramMotion.PulseTap(delBtn, 0.88f);
+            await DeleteMessageWithMotionAsync(msg, rowVisual);
         };
 
         var moreBtn = new Button
@@ -676,10 +726,11 @@ public sealed partial class ChatView : UserControl
             BorderThickness = new Thickness(0)
         };
         ToolTipService.SetToolTip(moreBtn, "Thêm tùy chọn");
-        moreBtn.Click += (s, _) => { if (s is FrameworkElement fe) BuildMessageContextFlyout(msg).ShowAt(fe); };
+        moreBtn.Click += (s, _) => { if (s is FrameworkElement fe) BuildMessageContextFlyout(msg, rowVisual).ShowAt(fe); };
 
         panel.Children.Add(heartBtn);
         panel.Children.Add(replyBtn);
+        panel.Children.Add(delBtn);
         panel.Children.Add(moreBtn);
 
         return new Border
@@ -691,6 +742,17 @@ public sealed partial class ChatView : UserControl
             BorderThickness = new Thickness(0.75),
             Child = panel
         };
+    }
+
+    private async Task DeleteMessageWithMotionAsync(ChatMessage msg, UIElement? rowVisual)
+    {
+        if (_engine is null) return;
+        if (rowVisual is not null)
+            TelegramMotion.CollapseOut(rowVisual, durationMs: 145);
+
+        var ok = await _engine.DeleteMessageForMeAsync(msg.ConversationId, msg.Id);
+        if (!ok && rowVisual is not null)
+            TelegramMotion.FadeSlideIn(rowVisual, offsetX: 0f, offsetY: 0f, durationMs: 120);
     }
 
     private static string BuildCompactMeta(ChatMessage msg)
@@ -718,7 +780,7 @@ public sealed partial class ChatView : UserControl
         return new CornerRadius(isFirst ? r : tight, r, r, tight);
     }
 
-    private FrameworkElement BuildMessageBody(ChatMessage msg, Brush fg, string metaText, bool overlayMeta)
+    private FrameworkElement BuildMessageBody(ChatMessage msg, Brush fg, string metaText, bool overlayMeta, UIElement rowVisual)
     {
         switch (msg.KindType)
         {
@@ -776,15 +838,9 @@ public sealed partial class ChatView : UserControl
                 stack.Children.Add(mediaGrid);
                 if (!string.IsNullOrEmpty(msg.Text) && !msg.Text.StartsWith('['))
                 {
-                    stack.Children.Add(new TextBlock
-                    {
-                        Text = msg.Text,
-                        FontSize = 13.5,
-                        Foreground = fg,
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true,
-                        Margin = new Thickness(4, 0, 4, 0)
-                    });
+                    var cap = CreateSelectableMessageTextBlock(msg, msg.Text, 13.5, 0, fg, rowVisual);
+                    cap.Margin = new Thickness(4, 0, 4, 0);
+                    stack.Children.Add(cap);
                 }
                 return stack;
             }
@@ -901,7 +957,7 @@ public sealed partial class ChatView : UserControl
             {
                 var stack = new StackPanel { Spacing = 6 };
                 if (!string.IsNullOrEmpty(msg.Text))
-                    stack.Children.Add(new TextBlock { Text = msg.Text, FontSize = 13.5, Foreground = fg, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                    stack.Children.Add(CreateSelectableMessageTextBlock(msg, msg.Text, 13.5, 0, fg, rowVisual));
 
                 var cardGrid = new Grid { ColumnSpacing = 8, Padding = new Thickness(8, 5, 8, 5) };
                 cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.5) });
@@ -981,16 +1037,41 @@ public sealed partial class ChatView : UserControl
                 };
 
             default:
-                return new TextBlock
-                {
-                    Text = msg.Text,
-                    FontSize = 13.8,
-                    LineHeight = 19.5,
-                    Foreground = fg,
-                    TextWrapping = TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true
-                };
+                return CreateSelectableMessageTextBlock(msg, msg.Text, 13.8, 19.5, fg, rowVisual);
         }
+    }
+
+    /// <summary>
+    /// Creates a selectable message TextBlock whose right-click opens Velo's Telegram message menu
+    /// (with Copy Selection when text is highlighted) instead of WinUI's built-in Copy-only menu swallowing right-click.
+    /// </summary>
+    private TextBlock CreateSelectableMessageTextBlock(ChatMessage msg, string text, double fontSize, double lineHeight, Brush fg, UIElement rowVisual)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = fontSize,
+            Foreground = fg,
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            ContextFlyout = null
+        };
+        if (lineHeight > 0) tb.LineHeight = lineHeight;
+
+        tb.ContextRequested += (_, e) =>
+        {
+            e.Handled = true;
+            var sel = tb.SelectedText;
+            var flyout = BuildMessageContextFlyout(msg, rowVisual, sel);
+            if (e.TryGetPosition(tb, out var pt)) flyout.ShowAt(tb, pt);
+            else flyout.ShowAt(tb);
+        };
+        tb.RightTapped += (_, e) =>
+        {
+            e.Handled = true;
+            BuildMessageContextFlyout(msg, rowVisual, tb.SelectedText).ShowAt(tb, e.GetPosition(tb));
+        };
+        return tb;
     }
 
     private async Task LoadMessageImageAsync(Image img, ChatMessage msg, string? url, string kind = "photo", int decodePx = 420)
@@ -1005,9 +1086,18 @@ public sealed partial class ChatView : UserControl
         if (src is not null) img.Source = src;
     }
 
-    private MenuFlyout BuildMessageContextFlyout(ChatMessage msg)
+    private MenuFlyout BuildMessageContextFlyout(ChatMessage msg, UIElement? rowVisual = null, string? selectedText = null)
     {
         var menu = new MenuFlyout();
+
+        if (!string.IsNullOrWhiteSpace(selectedText) && !msg.Menu.Protected)
+        {
+            var copySel = new MenuFlyoutItem { Text = "Sao chép đoạn đã chọn", Icon = new FontIcon { Glyph = "\uE8C8" } };
+            var snippet = selectedText;
+            copySel.Click += (_, _) => _engine?.CopyText(snippet);
+            menu.Items.Add(copySel);
+            menu.Items.Add(new MenuFlyoutSeparator());
+        }
 
         var reply = new MenuFlyoutItem { Text = "Trả lời", Icon = new FontIcon { Glyph = "\uE97A" } };
         reply.Click += (_, _) => { _replyingTo = msg; UpdateReplyBanner(); ComposerInput.Focus(FocusState.Programmatic); };
@@ -1051,7 +1141,12 @@ public sealed partial class ChatView : UserControl
             menu.Items.Add(star);
         }
 
-        if (msg.Menu.Recall || !string.IsNullOrEmpty(msg.Menu.Delete))
+        var isSelfCloud = !string.IsNullOrEmpty(_engine?.SelfConversationId) && msg.ConversationId == _engine.SelfConversationId;
+        var deleteMode = !string.IsNullOrEmpty(msg.Menu.Delete)
+            ? msg.Menu.Delete
+            : (!msg.IsStandalone ? (isSelfCloud || msg.Status == MessageStatus.Failed ? "plain" : "forMe") : "");
+
+        if (msg.Menu.Recall || !string.IsNullOrEmpty(deleteMode))
             menu.Items.Add(new MenuFlyoutSeparator());
 
         if (msg.Menu.Recall)
@@ -1061,19 +1156,29 @@ public sealed partial class ChatView : UserControl
             menu.Items.Add(recall);
         }
 
-        if (!string.IsNullOrEmpty(msg.Menu.Delete))
+        if (!string.IsNullOrEmpty(deleteMode))
         {
-            var del = new MenuFlyoutItem { Text = msg.Menu.Delete == "plain" ? "Xóa" : "Xóa chỉ ở phía tôi", Icon = new FontIcon { Glyph = "\uE74D" } };
-            del.Click += async (_, _) => { if (_engine is not null) await _engine.DeleteMessageForMeAsync(msg.ConversationId, msg.Id); };
+            var del = new MenuFlyoutItem
+            {
+                Text = deleteMode == "plain" ? "Xóa tin nhắn" : "Xóa chỉ ở phía tôi",
+                Icon = new FontIcon { Glyph = "\uE74D" }
+            };
+            del.Click += async (_, _) => await DeleteMessageWithMotionAsync(msg, rowVisual);
             menu.Items.Add(del);
         }
 
         return menu;
     }
 
-    // ---- Scroll FAB (GPU Spring Pop) ----
+    // ---- Scroll FAB (FPS-Throttled Observer + GPU Spring Pop) ----
 
     private void OnMessagesViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_scrollFabThrottler is not null) _scrollFabThrottler.Request(leading: true);
+        else UpdateFabFromScroll();
+    }
+
+    private void UpdateFabFromScroll()
     {
         var distFromBottom = MessagesScroller.ScrollableHeight - MessagesScroller.VerticalOffset;
         if (distFromBottom > 180) ShowFab();
@@ -1383,20 +1488,23 @@ public sealed partial class ChatView : UserControl
     private void OnToggleInspector(object sender, RoutedEventArgs e)
     {
         var open = InspectorToggle.IsChecked == true;
-        InspectorPane.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        InspectorColumn.Width = open ? new GridLength(306) : new GridLength(0);
         if (open)
         {
-            TelegramMotion.SlideInFromRight(InspectorPane, 34f, 190);
+            InspectorColumn.Width = new GridLength(306);
+            InspectorPane.Visibility = Visibility.Visible;
+            TelegramMotion.SlideInFromRight(InspectorPane, 34f, 195);
             _ = LoadSharedMediaAsync();
+        }
+        else
+        {
+            TelegramMotion.SlideOutToRight(InspectorPane, () => InspectorColumn.Width = new GridLength(0));
         }
     }
 
     private void OnCloseInspectorClick(object sender, RoutedEventArgs e)
     {
         InspectorToggle.IsChecked = false;
-        InspectorPane.Visibility = Visibility.Collapsed;
-        InspectorColumn.Width = new GridLength(0);
+        TelegramMotion.SlideOutToRight(InspectorPane, () => InspectorColumn.Width = new GridLength(0));
     }
 
     private async Task LoadSharedMediaAsync()
@@ -1445,6 +1553,8 @@ public sealed partial class ChatView : UserControl
                 Grid.SetRow(tile, rowIdx);
                 Grid.SetColumn(tile, colIdx);
                 grid.Children.Add(tile);
+                if (idx < 9 && FrameRateBudget.EnableStagger)
+                    TelegramMotion.FadeSlideIn(tile, offsetX: 0f, offsetY: 8f, durationMs: 165, delayMs: idx * 20, scaleFrom: 0.94f);
             }
             SharedMediaStack.Children.Add(grid);
         }

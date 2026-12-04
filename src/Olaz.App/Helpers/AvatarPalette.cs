@@ -43,12 +43,24 @@ public static class AvatarPalette
         }
     }
 
-    public static SolidColorBrush AvatarBrush(string? key) => new(Peers[BucketFor(key)].Bg);
+    private static readonly Dictionary<Color, SolidColorBrush> BrushCache = new();
+    private static readonly SolidColorBrush WhiteCachedBrush = new(Colors.White);
+    private static readonly SolidColorBrush TransparentCachedBrush = new(Colors.Transparent);
+
+    public static SolidColorBrush CachedBrush(Color color)
+    {
+        if (BrushCache.TryGetValue(color, out var hit)) return hit;
+        var created = new SolidColorBrush(color);
+        if (BrushCache.Count < 256) BrushCache[color] = created;
+        return created;
+    }
+
+    public static SolidColorBrush AvatarBrush(string? key) => CachedBrush(Peers[BucketFor(key)].Bg);
 
     public static SolidColorBrush SenderNameBrush(string? key, bool isDark)
     {
         var p = Peers[BucketFor(key)];
-        return new SolidColorBrush(isDark ? p.NameDark : p.NameLight);
+        return CachedBrush(isDark ? p.NameDark : p.NameLight);
     }
 
     public static string Initials(string? name)
@@ -87,7 +99,7 @@ public static class AvatarPalette
         return fallback;
     }
 
-    public static SolidColorBrush BrushFromHex(string? hex, Color fallback) => new(ParseHexColor(hex, fallback));
+    public static SolidColorBrush BrushFromHex(string? hex, Color fallback) => CachedBrush(ParseHexColor(hex, fallback));
 
     /// <summary>
     /// Creates a crisp Telegram-style circular avatar with a deterministic vibrant peer color

@@ -22,15 +22,17 @@ public sealed record ConversationRowData(
     bool IsMuted,
     bool IsSelf,
     bool IsMarkedUnread,
-    ConversationLabel? Label);
+    ConversationLabel? Label,
+    bool IsLastPinned = false);
 
 /// <summary>
 /// Pooled, zero-allocation-on-scroll Telegram conversation row for WinUI 3 <see cref="ItemsRepeater"/>.
-/// Reuses its visual tree (~14–18 live instances total regardless of chat count), paints cached avatars
-/// synchronously on frame 0, and constructs right-click menus lazily on demand.
+/// Features flush title/preview alignment, pinned-section hairline divider, zero brush allocations on bind,
+/// frame-0 cached avatar rendering, tactile GPU press feedback, and implicit GPU offset glide on pin reorder.
 /// </summary>
 public sealed class ConversationRowCard : Grid
 {
+    private readonly Border _cardSurface;
     private readonly Border _avatarCircle;
     private readonly TextBlock _avatarInitials;
     private readonly FontIcon _avatarCloudIcon;
@@ -41,6 +43,7 @@ public sealed class ConversationRowCard : Grid
     private readonly FontIcon _muteIcon;
     private readonly TextBlock _checkText;
     private readonly TextBlock _timeText;
+    private readonly Grid _bottomRow;
     private readonly Border _labelBadge;
     private readonly TextBlock _labelText;
     private readonly TextBlock _fromMeText;
@@ -48,9 +51,10 @@ public sealed class ConversationRowCard : Grid
     private readonly FontIcon _pinIcon;
     private readonly Border _unreadBadge;
     private readonly TextBlock _unreadText;
+    private readonly Border _pinnedDivider;
 
     private static readonly SolidColorBrush WhiteBrush = new(Colors.White);
-    private static readonly SolidColorBrush WhiteSubBrush = new(Color.FromArgb(218, 255, 255, 255));
+    private static readonly SolidColorBrush WhiteSubBrush = new(Color.FromArgb(220, 255, 255, 255));
     private static readonly SolidColorBrush WhiteTagBgBrush = new(Color.FromArgb(55, 255, 255, 255));
     private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
     private static readonly SolidColorBrush SelfCloudBlueBrush = new(Color.FromArgb(255, 51, 144, 236));
@@ -64,8 +68,8 @@ public sealed class ConversationRowCard : Grid
 
     public ConversationRowCard()
     {
-        Height = 62;
-        CornerRadius = new CornerRadius(10);
+        RowDefinitions.Add(new RowDefinition { Height = new GridLength(62) });
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Background = TransparentBrush;
 
         var row = new Grid { ColumnSpacing = 11, Padding = new Thickness(10, 0, 10, 0) };
@@ -119,18 +123,48 @@ public sealed class ConversationRowCard : Grid
         right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // Row 0: [Group] Title [Mute] ---- [✓✓] Time
-        var topRow = new Grid { ColumnSpacing = 5 };
+        var topRow = new Grid { ColumnSpacing = 6 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        _groupIcon = new FontIcon { Glyph = "\uE902", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        _titleText = new TextBlock { FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
-        _muteIcon = new FontIcon { Glyph = "\uE74F", FontSize = 11, Opacity = 0.72, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        titleStack.Children.Add(_groupIcon);
-        titleStack.Children.Add(_titleText);
-        titleStack.Children.Add(_muteIcon);
-        topRow.Children.Add(titleStack);
+        var titleGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        _groupIcon = new FontIcon
+        {
+            Glyph = "\uE902",
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        _titleText = new TextBlock
+        {
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _muteIcon = new FontIcon
+        {
+            Glyph = "\uE74F",
+            FontSize = 11,
+            Opacity = 0.72,
+            Margin = new Thickness(5, 1, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        Grid.SetColumn(_groupIcon, 0);
+        Grid.SetColumn(_titleText, 1);
+        Grid.SetColumn(_muteIcon, 2);
+        titleGrid.Children.Add(_groupIcon);
+        titleGrid.Children.Add(_titleText);
+        titleGrid.Children.Add(_muteIcon);
+        topRow.Children.Add(titleGrid);
 
         var timeStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         _checkText = new TextBlock { Text = "✓✓", FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
@@ -141,12 +175,13 @@ public sealed class ConversationRowCard : Grid
         topRow.Children.Add(timeStack);
         right.Children.Add(topRow);
 
-        // Row 1: [Label] [Bạn:] Preview ---- [Pin / Unread]
-        var bottomRow = new Grid { ColumnSpacing = 6 };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        // Row 1: [Label] [Bạn:] Preview ---- [Pin] [Unread]
+        // ColumnSpacing = 0 + explicit Margin on prefix elements guarantees 0px phantom indent when collapsed!
+        _bottomRow = new Grid { ColumnSpacing = 6 };
+        _bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var previewGrid = new Grid { ColumnSpacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        var previewGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
         previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -156,12 +191,26 @@ public sealed class ConversationRowCard : Grid
         {
             CornerRadius = new CornerRadius(4),
             Padding = new Thickness(5, 0.5, 5, 1),
+            Margin = new Thickness(0, 0, 5, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
             Child = _labelText
         };
-        _fromMeText = new TextBlock { Text = "Bạn:", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        _previewText = new TextBlock { FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1, VerticalAlignment = VerticalAlignment.Center };
+        _fromMeText = new TextBlock
+        {
+            Text = "Bạn:",
+            FontSize = 12.5,
+            Margin = new Thickness(0, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        _previewText = new TextBlock
+        {
+            FontSize = 12.5,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center
+        };
 
         Grid.SetColumn(_labelBadge, 0);
         Grid.SetColumn(_fromMeText, 1);
@@ -169,11 +218,24 @@ public sealed class ConversationRowCard : Grid
         previewGrid.Children.Add(_labelBadge);
         previewGrid.Children.Add(_fromMeText);
         previewGrid.Children.Add(_previewText);
-        bottomRow.Children.Add(previewGrid);
+        _bottomRow.Children.Add(previewGrid);
 
         var rightMeta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        _pinIcon = new FontIcon { Glyph = "\uE718", FontSize = 12, Opacity = 0.72, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        _unreadText = new TextBlock { FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        _pinIcon = new FontIcon
+        {
+            Glyph = "\uE718",
+            FontSize = 11.5,
+            Opacity = 0.78,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        _unreadText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = FontWeights.Bold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         _unreadBadge = new Border
         {
             CornerRadius = new CornerRadius(10),
@@ -187,16 +249,43 @@ public sealed class ConversationRowCard : Grid
         rightMeta.Children.Add(_pinIcon);
         rightMeta.Children.Add(_unreadBadge);
         Grid.SetColumn(rightMeta, 1);
-        bottomRow.Children.Add(rightMeta);
+        _bottomRow.Children.Add(rightMeta);
 
-        Grid.SetRow(bottomRow, 1);
-        right.Children.Add(bottomRow);
+        Grid.SetRow(_bottomRow, 1);
+        right.Children.Add(_bottomRow);
         Grid.SetColumn(right, 1);
         row.Children.Add(right);
-        Children.Add(row);
+
+        _cardSurface = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Background = TransparentBrush,
+            Child = row
+        };
+        Children.Add(_cardSurface);
+
+        // Subtle Telegram pinned-section separator line shown only beneath the last pinned conversation
+        _pinnedDivider = new Border
+        {
+            Height = 1,
+            Margin = new Thickness(66, 4, 12, 3),
+            Opacity = 0.75,
+            Visibility = Visibility.Collapsed
+        };
+        Grid.SetRow(_pinnedDivider, 1);
+        Children.Add(_pinnedDivider);
 
         PointerEntered += (_, _) => { _isHovered = true; ApplyRowBackground(); };
-        PointerExited += (_, _) => { _isHovered = false; ApplyRowBackground(); };
+        PointerExited += (_, _) => { _isHovered = false; ApplyRowBackground(); TelegramMotion.PressScale(_cardSurface, false); };
+        PointerPressed += (_, e) =>
+        {
+            if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+                TelegramMotion.PressScale(_cardSurface, true, 0.985f);
+        };
+        PointerReleased += (_, _) => TelegramMotion.PressScale(_cardSurface, false);
+        PointerCanceled += (_, _) => TelegramMotion.PressScale(_cardSurface, false);
+        PointerCaptureLost += (_, _) => TelegramMotion.PressScale(_cardSurface, false);
+
         Tapped += (_, _) =>
         {
             if (BoundData is { } d) OnSelect?.Invoke(d.Summary.Id);
@@ -206,7 +295,7 @@ public sealed class ConversationRowCard : Grid
             if (BoundData is { } d)
             {
                 e.Handled = true;
-                OnContextMenuRequested?.Invoke(d.Summary, this, e.GetPosition(this));
+                OnContextMenuRequested?.Invoke(d.Summary, _cardSurface, e.GetPosition(_cardSurface));
             }
         };
     }
@@ -216,6 +305,8 @@ public sealed class ConversationRowCard : Grid
         BoundData = data;
         var conv = data.Summary;
         var sel = data.IsSelected;
+
+        TelegramMotion.EnableImplicitOffset(this, 185);
 
         var primaryFg = sel ? WhiteBrush : AvatarPalette.ThemeBrush(this, "TgPrimaryTextBrush");
         var secondaryFg = sel ? WhiteSubBrush : AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
@@ -282,9 +373,9 @@ public sealed class ConversationRowCard : Grid
         {
             var c = AvatarPalette.ParseHexColor(lbl.ColorHex, Color.FromArgb(255, 51, 144, 236));
             _labelBadge.Visibility = Visibility.Visible;
-            _labelBadge.Background = sel ? WhiteTagBgBrush : new SolidColorBrush(Color.FromArgb(34, c.R, c.G, c.B));
+            _labelBadge.Background = sel ? WhiteTagBgBrush : AvatarPalette.CachedBrush(Color.FromArgb(34, c.R, c.G, c.B));
             _labelText.Text = lbl.Name;
-            _labelText.Foreground = sel ? WhiteBrush : new SolidColorBrush(c);
+            _labelText.Foreground = sel ? WhiteBrush : AvatarPalette.CachedBrush(c);
         }
         else
         {
@@ -294,13 +385,15 @@ public sealed class ConversationRowCard : Grid
         _fromMeText.Visibility = fromMe ? Visibility.Visible : Visibility.Collapsed;
         _fromMeText.Foreground = accentFg;
 
+        var previewStr = (conv.Preview?.Text ?? "").Trim();
         var hasUnread = conv.Unread > 0 || data.IsMarkedUnread;
-        _previewText.Text = conv.Preview?.Text ?? "";
+        _previewText.Text = previewStr;
         _previewText.Foreground = secondaryFg;
         _previewText.FontWeight = hasUnread && !sel ? FontWeights.Medium : FontWeights.Normal;
 
-        _pinIcon.Visibility = data.IsPinned && !hasUnread ? Visibility.Visible : Visibility.Collapsed;
-        _pinIcon.Foreground = secondaryFg;
+        // Keep pin icon clearly visible on pinned chats (even alongside unread badges, like Telegram Desktop)
+        _pinIcon.Visibility = data.IsPinned ? Visibility.Visible : Visibility.Collapsed;
+        _pinIcon.Foreground = sel ? WhiteSubBrush : AvatarPalette.ThemeBrush(this, "TgSecondaryTextBrush");
 
         if (hasUnread)
         {
@@ -316,20 +409,28 @@ public sealed class ConversationRowCard : Grid
             _unreadBadge.Visibility = Visibility.Collapsed;
         }
 
+        var hasBottomContent = data.Label is not null || fromMe || !string.IsNullOrEmpty(previewStr) || data.IsPinned || hasUnread;
+        _bottomRow.Visibility = hasBottomContent ? Visibility.Visible : Visibility.Collapsed;
+
+        // Hairline divider separating pinned block from regular conversations
+        _pinnedDivider.Visibility = data.IsLastPinned ? Visibility.Visible : Visibility.Collapsed;
+        if (data.IsLastPinned)
+            _pinnedDivider.Background = AvatarPalette.ThemeBrush(this, "TgDividerBrush");
+
         ApplyRowBackground();
     }
 
     public void ApplyRowBackground()
     {
-        if (BoundData is null) { Background = TransparentBrush; return; }
+        if (BoundData is null) { _cardSurface.Background = TransparentBrush; return; }
         if (BoundData.IsSelected)
-            Background = AvatarPalette.ThemeBrush(this, "TgRowSelectedBrush");
+            _cardSurface.Background = AvatarPalette.ThemeBrush(this, "TgRowSelectedBrush");
         else if (_isHovered)
-            Background = AvatarPalette.ThemeBrush(this, "TgRowHoverBrush");
+            _cardSurface.Background = AvatarPalette.ThemeBrush(this, "TgRowHoverBrush");
         else if (BoundData.IsPinned)
-            Background = AvatarPalette.ThemeBrush(this, "TgRowPinnedBgBrush");
+            _cardSurface.Background = AvatarPalette.ThemeBrush(this, "TgRowPinnedBgBrush");
         else
-            Background = TransparentBrush;
+            _cardSurface.Background = TransparentBrush;
     }
 
     private async Task LoadAvatarAsync(string url, MediaLoader? loader)

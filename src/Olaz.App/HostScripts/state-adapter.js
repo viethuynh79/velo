@@ -145,6 +145,7 @@
           return {
             friends: f.default || f, groups: g.default || g,
             convs: pick((i) => typeof i.getConvByIdSync === 'function' && typeof i.addOrUpdateConv === 'function'),
+            pin: pick((i) => typeof i.isPinned === 'function' && typeof i.getAllPinnedConversations === 'function'),
             unread: pick((i) => typeof i.getUnreadByConvIdSync === 'function'),
             preview: pick((i) => typeof i.convertDBMessageToPreviewItem === 'function'),
           };
@@ -264,7 +265,7 @@
             const row = {
               id: String(id), isGroup, name: name || '',
               avatar: safe(() => (isGroup ? m.groups.getAvatarGroup(id) : m.friends.getAvatar(id)), '') || '',
-              pinned: !!c.pinned, members: isGroup ? safe(() => m.groups.getTotalMember(id), 0) : 0,
+              pinned: !!c.pinned || !!safe(() => m.pin && m.pin.isPinned(id), false), members: isGroup ? safe(() => m.groups.getTotalMember(id), 0) : 0,
               unread: (u && (u.smsUnreadCount || 0)) || 0,
               preview: previewOf(m, id),
             };

@@ -9,6 +9,7 @@
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="OnQuickSwitcherShortcut" />
             <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearchShortcut" />
+            <KeyboardAccelerator Key="P" Modifiers="Control,Shift" Invoked="OnTogglePerfHudShortcut" />
             <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnFolderShortcut" />
             <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnFolderShortcut" />
             <KeyboardAccelerator Key="Number3" Modifiers="Control" Invoked="OnFolderShortcut" />
@@ -58,6 +59,21 @@
                     Foreground="#8FA8BF"
                     VerticalAlignment="Center" />
             </StackPanel>
+            <Border
+                x:Name="PerfHudPill"
+                Visibility="Collapsed"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Padding="8,2"
+                CornerRadius="10"
+                Background="#26384B">
+                <TextBlock
+                    x:Name="PerfHudText"
+                    FontFamily="Consolas"
+                    FontSize="10.5"
+                    Foreground="#7FD49B"
+                    VerticalAlignment="Center" />
+            </Border>
         </Grid>
 
         <!-- Main Phase Content -->
@@ -97,10 +113,10 @@
             HorizontalAlignment="Center"
             VerticalAlignment="Bottom"
             Margin="0,0,0,72"
-            Padding="16,8"
+            Padding="16,8,10,8"
             CornerRadius="20"
             Background="{ThemeResource TgRailBgBrush}">
-            <StackPanel Orientation="Horizontal" Spacing="12">
+            <StackPanel Orientation="Horizontal" Spacing="10">
                 <TextBlock x:Name="DeleteUndoText" Foreground="White" FontSize="13" VerticalAlignment="Center" />
                 <Button
                     Content="Hoàn tác"
@@ -110,6 +126,18 @@
                     FontWeight="SemiBold"
                     Padding="6,2"
                     Click="OnUndoDeleteClick" />
+                <Button
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Foreground="#9AB0C4"
+                    Width="26"
+                    Height="26"
+                    Padding="0"
+                    CornerRadius="13"
+                    ToolTipService.ToolTip="Đóng"
+                    Click="OnCommitDeleteClick">
+                    <FontIcon Glyph="&#xE711;" FontSize="10" />
+                </Button>
             </StackPanel>
         </Border>
 

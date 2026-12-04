@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Olaz.App.Helpers;
 using Olaz.App.Host;
 using Olaz.Core.Runtime;
 
@@ -29,6 +30,9 @@ public sealed partial class SettingsDialog : ContentDialog
 
         ThemeCombo.SelectedIndex = currentTheme switch { ElementTheme.Light => 1, ElementTheme.Dark => 2, _ => 0 };
         BackdropCombo.SelectedIndex = currentBackdrop switch { "MicaAlt" => 1, "Mica" => 2, "Acrylic" => 3, _ => 0 };
+        MotionPresetCombo.SelectedIndex = (int)FrameRateBudget.Preset;
+        PerfHudToggle.IsOn = FrameRateBudget.ShowPerfHud;
+        PerfStatsText.Text = UiPerfMonitor.FormatSummary();
 
         NotiToggle.IsOn = engine.NotificationSettings.Enabled;
         SoundToggle.IsOn = engine.NotificationSettings.Sound;
@@ -53,8 +57,28 @@ public sealed partial class SettingsDialog : ContentDialog
     private void OnBackdropChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_initializing) return;
-        var tag = (BackdropCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "MicaAlt";
+        var tag = (BackdropCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "None";
         _setBackdrop(tag);
+    }
+
+    private void OnMotionPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing) return;
+        var tag = (MotionPresetCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        var preset = tag switch
+        {
+            "Balanced30" => MotionPreset.Balanced30,
+            "Lite15" => MotionPreset.Lite15,
+            _ => MotionPreset.Smooth60
+        };
+        FrameRateBudget.SetMotionPreset(preset);
+        PerfStatsText.Text = UiPerfMonitor.FormatSummary();
+    }
+
+    private void OnPerfHudToggled(object sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        FrameRateBudget.SetShowPerfHud(PerfHudToggle.IsOn);
     }
 
     private void OnNotiToggled(object sender, RoutedEventArgs e)

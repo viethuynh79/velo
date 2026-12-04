@@ -5,7 +5,7 @@
     xmlns:views="using:Olaz.App.Views">
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="72" />
+            <ColumnDefinition x:Name="RailColumn" Width="72" />
             <ColumnDefinition x:Name="ListColumn" Width="338" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>

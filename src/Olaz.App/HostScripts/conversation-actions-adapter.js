@@ -232,7 +232,20 @@
       const leave = safe(() => X.convInfo.getLeaveType(rec), undefined);
       if (leave) left[id] = String(leave);
     }
-    return { epoch: EPOCH, flags, left, hidden: hiddenSnapshot(), markUnread: !!safe(() => X.cfg.mark_unread.enable, false), late };
+    const pinnedRaw = (safe(() => X.pin.getAllPinnedConversations(undefined), []) || [])
+      .filter((p) => p && p.id !== undefined && safe(() => X.pin.isPinned(String(p.id)), false))
+      .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0));
+    const pinnedIds = [];
+    const pinPriorities = {};
+    for (const p of pinnedRaw) {
+      const pid = String(p.id);
+      if (!own(pinPriorities, pid)) {
+        pinnedIds.push(pid);
+        pinPriorities[pid] = Number(p.priority) || 0;
+        flags[pid] = (flags[pid] || 0) | F.PINNED;
+      }
+    }
+    return { epoch: EPOCH, flags, pinnedIds, pinPriorities, left, hidden: hiddenSnapshot(), markUnread: !!safe(() => X.cfg.mark_unread.enable, false), late };
   };
   const publish = () => {
     resolve();
@@ -339,6 +352,7 @@
     try {
       const r = unpin ? X.pin.unpin([id]) : X.pin.pin([id]);
       if (r && typeof r.then === 'function') await r;
+      publish();
       publishSoon();
       return { ok: true, text: unpin ? TEXT.unpinOk : TEXT.pinOk };
     } catch (e) { return { ok: false, text: errString(e, unpin ? TEXT.unpinFail : TEXT.pinFail) }; }

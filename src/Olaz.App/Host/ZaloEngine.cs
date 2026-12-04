@@ -491,8 +491,18 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
             }
         }
 
+        ResortConversations();
+    }
+
+    public bool IsConversationPinned(ConversationSummary conv) =>
+        conv.Pinned || ConversationActions.IsPinned(conv.Id);
+
+    private void ResortConversations()
+    {
         var sorted = _convIndex.Values
-            .OrderByDescending(c => c.Pinned)
+            .OrderByDescending(IsConversationPinned)
+            .ThenBy(c => IsConversationPinned(c) ? ConversationActions.GetPinRank(c.Id) : int.MaxValue)
+            .ThenByDescending(c => IsConversationPinned(c) ? ConversationActions.GetPinPriority(c.Id) : long.MinValue)
             .ThenByDescending(c => c.Preview?.Date ?? DateTimeOffset.MinValue)
             .ThenBy(c => c.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
@@ -646,6 +656,8 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
     private void HandleConversationActions(Dictionary<string, object?> json)
     {
         ConversationActions.Apply(json);
+        if (_convIndex.Count > 0)
+            ResortConversations();
         ConversationExtrasChanged?.Invoke();
     }
 
@@ -804,31 +816,62 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
     public async Task RecallMessageAsync(string convId, string msgId)
     {
         var res = await CallAdapterAsync("__zaloMsgActions", "recall", convId, msgId) as Dictionary<string, object?>;
-        if (res?.GetValueOrDefault("status") as string != "done")
+        var status = res?.GetValueOrDefault("status") as string;
+        if (status == "done")
+        {
+            ShowToast("Đã thu hồi tin nhắn");
+        }
+        else
+        {
+            EngineLog.Shared.Write($"engine: recall failed conv={convId} msg={msgId} status={status ?? "null"}");
             ShowToast(res?.GetValueOrDefault("text") as string ?? "Thu hồi tin nhắn không thành công");
+        }
     }
 
-    public async Task DeleteMessageForMeAsync(string convId, string msgId, bool confirmed = true)
+    public async Task<bool> DeleteMessageForMeAsync(string convId, string msgId, bool confirmed = true)
     {
         var res = await CallAdapterAsync("__zaloMsgActions", "deleteForMe", convId, msgId, confirmed) as Dictionary<string, object?>;
-        if (res?.GetValueOrDefault("status") as string == "done" && res.GetValueOrDefault("undo") is Dictionary<string, object?> undo)
+        var status = res?.GetValueOrDefault("status") as string;
+        if (status == "confirm")
         {
-            var id = undo.GetValueOrDefault("id") as string ?? "";
-            var ms = Math.Max(3000, ModelJson.ToInt(undo.GetValueOrDefault("ms")));
-            DeleteUndo = new DeleteUndoState(id, convId, Math.Max(1, ModelJson.ToInt(undo.GetValueOrDefault("count"))), DateTimeOffset.UtcNow.AddMilliseconds(ms));
-            _ = Task.Delay(ms).ContinueWith(_ => _dispatcher.TryEnqueue(() =>
+            res = await CallAdapterAsync("__zaloMsgActions", "deleteForMe", convId, msgId, true) as Dictionary<string, object?>;
+            status = res?.GetValueOrDefault("status") as string;
+        }
+
+        if (status == "done")
+        {
+            // Immediate optimistic local removal so deletion feels instantaneous; Undo restores via Redux sync.
+            if (_messagesByConv.TryGetValue(convId, out var list))
             {
-                if (DeleteUndo?.Id == id)
+                var removedCount = list.RemoveAll(m => m.Id == msgId);
+                if (removedCount > 0 && convId == OpenConversationId)
+                    SyncCurrentMessages(convId, isSwitch: false);
+            }
+
+            if (res?.GetValueOrDefault("undo") is Dictionary<string, object?> undo)
+            {
+                var id = undo.GetValueOrDefault("id") as string ?? "";
+                var ms = Math.Max(4000, ModelJson.ToInt(undo.GetValueOrDefault("ms")));
+                DeleteUndo = new DeleteUndoState(id, convId, Math.Max(1, ModelJson.ToInt(undo.GetValueOrDefault("count"))), DateTimeOffset.UtcNow.AddMilliseconds(ms));
+                _ = Task.Delay(ms).ContinueWith(_ => _dispatcher.TryEnqueue(() =>
                 {
-                    DeleteUndo = null;
-                    _ = CallAdapterAsync("__zaloMsgActions", "dropDelete", id);
-                }
-            }));
+                    if (DeleteUndo?.Id == id)
+                    {
+                        DeleteUndo = null;
+                        _ = CallAdapterAsync("__zaloMsgActions", "dropDelete", id);
+                    }
+                }));
+            }
+            else
+            {
+                ShowToast("Đã xóa tin nhắn");
+            }
+            return true;
         }
-        else if (res?.GetValueOrDefault("status") as string != "done")
-        {
-            ShowToast(res?.GetValueOrDefault("text") as string ?? "Không thể xóa tin nhắn");
-        }
+
+        EngineLog.Shared.Write($"engine: deleteForMe failed conv={convId} msg={msgId} status={status ?? "null"}");
+        ShowToast(res?.GetValueOrDefault("text") as string ?? "Không thể xóa tin nhắn");
+        return false;
     }
 
     public async Task UndoDeleteAsync()
@@ -836,7 +879,17 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
         var current = DeleteUndo;
         if (current is null) return;
         DeleteUndo = null;
-        await CallAdapterAsync("__zaloMsgActions", "undoDelete", current.Id);
+        var res = await CallAdapterAsync("__zaloMsgActions", "undoDelete", current.Id) as Dictionary<string, object?>;
+        if (res?.GetValueOrDefault("status") as string == "done")
+            ShowToast("Đã khôi phục tin nhắn");
+    }
+
+    public void CommitDeleteUndo()
+    {
+        var current = DeleteUndo;
+        if (current is null) return;
+        DeleteUndo = null;
+        _ = CallAdapterAsync("__zaloMsgActions", "commitDelete", current.Id);
     }
 
     public async Task ForwardMessageAsync(string convId, string msgId, List<string> targets)
@@ -967,6 +1020,20 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
     public async Task TogglePinConversationAsync(string convId, bool pin)
     {
         var res = await CallAdapterAsync("__zaloConvActions", pin ? "pin" : "unpin", convId) as Dictionary<string, object?>;
+        var ok = ModelJson.ToBool(res?.GetValueOrDefault("ok"));
+        var full = ModelJson.ToBool(res?.GetValueOrDefault("full"));
+        if (ok)
+        {
+            ConversationActions.SetOptimisticPin(convId, pin);
+            ResortConversations();
+            ConversationExtrasChanged?.Invoke();
+        }
+        if (full)
+        {
+            var limit = Math.Max(1, ModelJson.ToInt(res?.GetValueOrDefault("limit")));
+            ShowToast($"Đã đạt giới hạn {limit} hội thoại ghim. Hãy bỏ ghim bớt 1 hội thoại trước.");
+            return;
+        }
         if (res?.GetValueOrDefault("text") is string t && !string.IsNullOrEmpty(t)) ShowToast(t);
     }
 
@@ -981,8 +1048,27 @@ public sealed partial class ZaloEngine : ObservableObject, IMainProcessHost, IDi
 
     public async Task DeleteConversationAsync(string convId)
     {
-        var res = await CallAdapterAsync("__zaloConvActions", "delete", convId) as Dictionary<string, object?>;
-        if (res?.GetValueOrDefault("text") is string t && !string.IsNullOrEmpty(t)) ShowToast(t);
+        var res = await CallAdapterAsync("__zaloConvActions", "deleteConversation", convId) as Dictionary<string, object?>;
+        var ok = ModelJson.ToBool(res?.GetValueOrDefault("ok"));
+        if (ok)
+        {
+            _convIndex.Remove(convId);
+            _messagesByConv.Remove(convId);
+            if (OpenConversationId == convId)
+            {
+                OpenConversationId = null;
+                _currentMessages = [];
+                CurrentMessagesChanged?.Invoke("", true);
+            }
+            ResortConversations();
+            ShowToast("Đã xóa hội thoại");
+        }
+        else
+        {
+            EngineLog.Shared.Write($"engine: deleteConversation failed conv={convId}");
+            var t = res?.GetValueOrDefault("text") as string;
+            ShowToast(!string.IsNullOrEmpty(t) ? t : "Không thể xóa hội thoại");
+        }
     }
 
     // Notifications & Mute

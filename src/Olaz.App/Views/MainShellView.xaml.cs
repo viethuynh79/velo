@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Text;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
@@ -29,11 +31,17 @@ public sealed partial class MainShellView : UserControl
     private readonly ConversationRowElementFactory _rowFactory = new();
     private string? _renderedSelectedId;
 
-    // 24ms frame-coalescer so burst updates from Zalo WebSocket coalesce into 1 smooth UI pass
-    private DispatcherQueueTimer? _coalesceTimer;
+    // Adaptive FPS-budgeted coalescer & search debouncer (react-frame-rate pattern)
+    private FrameThrottler? _refreshThrottler;
+    private FrameThrottler? _searchDebouncer;
     private bool _pendingRailRefresh;
     private bool _pendingChipsRefresh;
     private bool _pendingListRefresh;
+
+    // Memoized signatures to eliminate redundant FolderRail & SubChips DOM rebuilds (react-performance pattern)
+    private string _lastRailSignature = "";
+    private string _lastChipsSignature = "";
+    private double _lastResponsiveWidth;
 
     private static readonly (string Glyph, string Name)[] FolderIcons =
     [
@@ -59,10 +67,32 @@ public sealed partial class MainShellView : UserControl
 
         ActualThemeChanged += (_, _) =>
         {
+            _lastRailSignature = "";
+            _lastChipsSignature = "";
             RebuildFolderRail();
             RebuildSubChips();
             ForceRebindVisibleCards();
         };
+
+        SizeChanged += (_, e) => ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private double ComputeListColumnWidth(double totalWidth)
+    {
+        if (totalWidth <= 0) return 338;
+        if (totalWidth < 860) return 256;
+        if (totalWidth < 1140) return 296;
+        return 338;
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (Math.Abs(width - _lastResponsiveWidth) < 12) return;
+        _lastResponsiveWidth = width;
+        RailColumn.Width = new GridLength(width < 860 ? 60 : 72);
+        if (_showingMessages)
+            ListColumn.Width = new GridLength(ComputeListColumnWidth(width));
+        ChatView.ApplyResponsiveWidth(width);
     }
 
     public void Bind(ZaloEngine engine, Window hostWindow)
@@ -72,10 +102,8 @@ public sealed partial class MainShellView : UserControl
         ContactsView.Bind(engine);
         CloudView.Bind(engine);
 
-        _coalesceTimer = DispatcherQueue.CreateTimer();
-        _coalesceTimer.Interval = TimeSpan.FromMilliseconds(24);
-        _coalesceTimer.IsRepeating = false;
-        _coalesceTimer.Tick += (_, _) => FlushCoalescedRefresh();
+        _refreshThrottler = new FrameThrottler(DispatcherQueue, () => FrameRateBudget.ListCoalesceMs, FlushCoalescedRefresh);
+        _searchDebouncer = new FrameThrottler(DispatcherQueue, () => FrameRateBudget.SearchDebounceMs, () => SyncVisibleConversations(animate: false));
 
         engine.ConversationsChanged += () => ScheduleRefresh(rail: true, chips: false, list: true);
         engine.ConversationExtrasChanged += () => ScheduleRefresh(rail: true, chips: true, list: true);
@@ -125,8 +153,7 @@ public sealed partial class MainShellView : UserControl
         _pendingRailRefresh |= rail;
         _pendingChipsRefresh |= chips;
         _pendingListRefresh |= list;
-        if (_coalesceTimer is { IsRunning: false })
-            _coalesceTimer.Start();
+        _refreshThrottler?.Request(leading: false);
     }
 
     private void FlushCoalescedRefresh()
@@ -163,26 +190,48 @@ public sealed partial class MainShellView : UserControl
         if (!_railTabs.Any(t => t.Id == _activeFolderId))
             _activeFolderId = "all";
 
+        var contactsActive = !_showingMessages && ContactsView.Visibility == Visibility.Visible;
+        var sig = new StringBuilder(160);
+        sig.Append(ActualTheme).Append('|').Append(_showingMessages).Append('|').Append(_viewingStrangers).Append('|').Append(contactsActive).Append('|').Append(_activeFolderId);
+
+        var tabCounts = new List<(ChatFolderTab Tab, int Total, int Unmuted)>(_railTabs.Count);
+        foreach (var tab in _railTabs)
+        {
+            var (unreadTotal, unreadUnmuted) = ChatFolderStore.CountUnreadForTab(
+                tab, _engine.Conversations, _engine.SelfConversationId,
+                _engine.ConversationExtras, _engine.ConversationActions, _engine.NotificationSettings);
+            tabCounts.Add((tab, unreadTotal, unreadUnmuted));
+            sig.Append(';').Append(tab.Id).Append(':').Append(tab.Name).Append(':').Append(tab.IconGlyph).Append(':').Append(unreadTotal).Append('/').Append(unreadUnmuted);
+        }
+
+        var nextSig = sig.ToString();
+        if (nextSig == _lastRailSignature)
+        {
+            UiPerfMonitor.RecordRailSkipped();
+            return;
+        }
+        _lastRailSignature = nextSig;
+        UiPerfMonitor.RecordRailRebuild();
+
         FolderRailPanel.Children.Clear();
         var activeBg = AvatarPalette.ThemeBrush(this, "TgRailActiveBgBrush");
         var hoverBg = AvatarPalette.ThemeBrush(this, "TgRailHoverBrush");
         var normalFg = AvatarPalette.ThemeBrush(this, "TgRailFgBrush");
         var activeFg = AvatarPalette.ThemeBrush(this, "TgRailActiveFgBrush");
         var badgeBlue = AvatarPalette.ThemeBrush(this, "TgUnreadBadgeBrush");
-        var badgeMuted = new SolidColorBrush(Color.FromArgb(255, 86, 108, 128));
+        var badgeMuted = AvatarPalette.CachedBrush(Color.FromArgb(255, 86, 108, 128));
+        var whiteBrush = AvatarPalette.CachedBrush(Colors.White);
+        var clearBrush = AvatarPalette.CachedBrush(Colors.Transparent);
 
-        foreach (var tab in _railTabs)
+        foreach (var (tab, unreadTotal, unreadUnmuted) in tabCounts)
         {
             var isSelected = _showingMessages && !_viewingStrangers && tab.Id == _activeFolderId;
-            var (unreadTotal, unreadUnmuted) = ChatFolderStore.CountUnreadForTab(
-                tab, _engine.Conversations, _engine.SelfConversationId,
-                _engine.ConversationExtras, _engine.ConversationActions, _engine.NotificationSettings);
 
             var rootGrid = new Grid { Width = 60, Height = 54 };
 
             if (isSelected)
             {
-                rootGrid.Children.Add(new Border
+                var pill = new Border
                 {
                     Width = 3,
                     Height = 28,
@@ -190,7 +239,8 @@ public sealed partial class MainShellView : UserControl
                     Background = activeFg,
                     HorizontalAlignment = HorizontalAlignment.Left,
                     VerticalAlignment = VerticalAlignment.Center
-                });
+                };
+                rootGrid.Children.Add(pill);
             }
 
             var contentStack = new StackPanel
@@ -240,7 +290,7 @@ public sealed partial class MainShellView : UserControl
                     Child = new TextBlock
                     {
                         Text = badgeText,
-                        Foreground = new SolidColorBrush(Colors.White),
+                        Foreground = whiteBrush,
                         FontSize = 9.5,
                         FontWeight = FontWeights.Bold
                     }
@@ -252,14 +302,14 @@ public sealed partial class MainShellView : UserControl
                 Width = 60,
                 Height = 54,
                 CornerRadius = new CornerRadius(10),
-                Background = isSelected ? activeBg : new SolidColorBrush(Colors.Transparent),
+                Background = isSelected ? activeBg : clearBrush,
                 Child = rootGrid
             };
             ToolTipService.SetToolTip(tile, tab.Name + (unreadTotal > 0 ? $" ({unreadTotal} chưa đọc)" : ""));
 
             var captured = tab;
             tile.PointerEntered += (_, _) => { if (!isSelected) tile.Background = hoverBg; };
-            tile.PointerExited += (_, _) => { if (!isSelected) tile.Background = new SolidColorBrush(Colors.Transparent); };
+            tile.PointerExited += (_, _) => { if (!isSelected) tile.Background = clearBrush; };
             tile.Tapped += (_, _) =>
             {
                 TelegramMotion.PulseTap(tile);
@@ -285,7 +335,6 @@ public sealed partial class MainShellView : UserControl
             FolderRailPanel.Children.Add(tile);
         }
 
-        var contactsActive = !_showingMessages && ContactsView.Visibility == Visibility.Visible;
         RailContactsIcon.Foreground = contactsActive ? activeFg : normalFg;
         RailContactsLabel.Foreground = contactsActive ? activeFg : normalFg;
     }
@@ -323,10 +372,22 @@ public sealed partial class MainShellView : UserControl
     private void RebuildSubChips()
     {
         if (_engine is null) return;
-        SubChipsPanel.Children.Clear();
 
         var activeTab = _railTabs.FirstOrDefault(t => t.Id == _activeFolderId)
                         ?? new ChatFolderTab("all", "Tất cả", "\uE8BD", ChatFolderKind.All);
+
+        var sig = new StringBuilder(128);
+        sig.Append(ActualTheme).Append('|').Append(_viewingStrangers).Append('|').Append(activeTab.Id).Append('|').Append(activeTab.Name).Append('|').Append(_subFilter);
+        if (!_viewingStrangers && activeTab.Kind == ChatFolderKind.All)
+        {
+            foreach (var lbl in _engine.ConversationExtras.Labels.Take(6))
+                sig.Append(';').Append(lbl.Id).Append(':').Append(lbl.Name).Append(':').Append(lbl.ColorHex);
+        }
+        var nextSig = sig.ToString();
+        if (nextSig == _lastChipsSignature) return;
+        _lastChipsSignature = nextSig;
+
+        SubChipsPanel.Children.Clear();
         ActiveFolderTitle.Text = _viewingStrangers ? "Tin nhắn từ người lạ" : activeTab.Name;
         EditCurrentFolderBtn.Visibility = !_viewingStrangers && activeTab.Kind == ChatFolderKind.Custom
             ? Visibility.Visible
@@ -345,6 +406,7 @@ public sealed partial class MainShellView : UserControl
                 var chip = MakeChip(lbl.Name, _subFilter == chipKey, lbl.ColorHex);
                 chip.Click += (_, _) =>
                 {
+                    TelegramMotion.PulseTap(chip, 0.93f);
                     _subFilter = _subFilter == chipKey ? "all" : chipKey;
                     RebuildSubChips();
                     SyncVisibleConversations(animate: true);
@@ -359,6 +421,7 @@ public sealed partial class MainShellView : UserControl
         var chip = MakeChip(label, _subFilter == key, dotHex: null);
         chip.Click += (_, _) =>
         {
+            TelegramMotion.PulseTap(chip, 0.93f);
             _subFilter = key;
             RebuildSubChips();
             SyncVisibleConversations(animate: true);
@@ -399,6 +462,7 @@ public sealed partial class MainShellView : UserControl
     private void SyncVisibleConversations(bool animate)
     {
         if (_engine is null) return;
+        var perfStart = Stopwatch.GetTimestamp();
         var extras = _engine.ConversationExtras;
         var actions = _engine.ConversationActions;
         var noti = _engine.NotificationSettings;
@@ -449,20 +513,35 @@ public sealed partial class MainShellView : UserControl
                 ContactsState.FoldVietnamese(c.PreviewLine).Contains(needle));
         }
 
+        // Enforce strict Telegram/Zalo pin ordering everywhere: pinned always at top in exact pin priority order
+        var ordered = source
+            .OrderByDescending(c => c.Pinned || actions.IsPinned(c.Id))
+            .ThenBy(c => (c.Pinned || actions.IsPinned(c.Id)) ? actions.GetPinRank(c.Id) : int.MaxValue)
+            .ThenByDescending(c => (c.Pinned || actions.IsPinned(c.Id)) ? actions.GetPinPriority(c.Id) : long.MinValue)
+            .ThenByDescending(c => c.Preview?.Date ?? DateTimeOffset.MinValue)
+            .ThenBy(c => c.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
         var selectedId = _engine.OpenConversationId;
         _renderedSelectedId = selectedId;
 
-        var next = new List<ConversationRowData>();
-        foreach (var conv in source)
+        var pinnedCount = ordered.Count(c => c.Pinned || actions.IsPinned(c.Id));
+        var showPinnedDivider = pinnedCount > 0 && pinnedCount < ordered.Count;
+
+        var next = new List<ConversationRowData>(ordered.Count);
+        for (var idx = 0; idx < ordered.Count; idx++)
         {
+            var conv = ordered[idx];
+            var isPinned = conv.Pinned || actions.IsPinned(conv.Id);
             next.Add(new ConversationRowData(
                 conv,
                 IsSelected: conv.Id == selectedId,
-                IsPinned: conv.Pinned || actions.IsPinned(conv.Id),
+                IsPinned: isPinned,
                 IsMuted: noti.IsMuted(conv.Id),
                 IsSelf: !string.IsNullOrEmpty(_engine.SelfConversationId) && conv.Id == _engine.SelfConversationId,
                 IsMarkedUnread: actions.GetFlags(conv.Id).HasFlag(ConversationActionFlags.UnreadMark),
-                Label: extras.LabelOf(conv.Id)));
+                Label: extras.LabelOf(conv.Id),
+                IsLastPinned: showPinnedDivider && idx == pinnedCount - 1));
         }
 
         ActiveFolderCount.Text = next.Count > 0 ? $"· {next.Count}" : "";
@@ -474,6 +553,7 @@ public sealed partial class MainShellView : UserControl
                 ? "Chưa có hội thoại nào trong mục này"
                 : "Không tìm thấy hội thoại phù hợp";
             EmptyConversationsPanel.Visibility = Visibility.Visible;
+            UiPerfMonitor.RecordListSync(perfStart, 0);
             return;
         }
 
@@ -496,8 +576,29 @@ public sealed partial class MainShellView : UserControl
         while (_visibleRows.Count > next.Count)
             _visibleRows.RemoveAt(_visibleRows.Count - 1);
 
+        UiPerfMonitor.RecordListSync(perfStart, next.Count);
+
         if (animate)
-            TelegramMotion.FadeSlideIn(ConversationsRepeater, offsetX: 0f, offsetY: 8f, durationMs: 135);
+        {
+            if (FrameRateBudget.EnableStagger)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    var cards = new List<UIElement>(8);
+                    for (var i = 0; i < Math.Min(8, _visibleRows.Count); i++)
+                    {
+                        if (ConversationsRepeater.TryGetElement(i) is UIElement el)
+                            cards.Add(el);
+                    }
+                    if (cards.Count > 0)
+                        TelegramMotion.StaggerFadeSlideIn(cards, offsetX: 0f, offsetY: 9f, durationMs: 160, staggerMs: 18);
+                });
+            }
+            else
+            {
+                TelegramMotion.FadeSlideIn(ConversationsRepeater, offsetX: 0f, offsetY: 7f, durationMs: 130);
+            }
+        }
     }
 
     private void OnConversationElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
@@ -670,10 +771,26 @@ public sealed partial class MainShellView : UserControl
         {
             menu.Items.Add(new MenuFlyoutSeparator());
             var del = new MenuFlyoutItem { Text = "Xóa hội thoại", Icon = new FontIcon { Glyph = "\uE74D" } };
-            del.Click += async (_, _) => await _engine.DeleteConversationAsync(conv.Id);
+            del.Click += async (_, _) => await ConfirmAndDeleteConversationAsync(conv);
             menu.Items.Add(del);
         }
         return menu;
+    }
+
+    private async Task ConfirmAndDeleteConversationAsync(ConversationSummary conv)
+    {
+        if (_engine is null || XamlRoot is null) return;
+        var dialog = new ContentDialog
+        {
+            Title = "Xóa hội thoại?",
+            Content = $"Toàn bộ lịch sử trò chuyện với “{conv.DisplayName}” trên máy này sẽ bị xóa.",
+            PrimaryButtonText = "Xóa hội thoại",
+            CloseButtonText = "Hủy",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await _engine.DeleteConversationAsync(conv.Id);
     }
 
     // ---- Telegram Chat Folder Manager & Editor Dialogs ----
@@ -1010,7 +1127,7 @@ public sealed partial class MainShellView : UserControl
         if (_showingMessages && ChatView.Visibility == Visibility.Visible) return;
         _showingMessages = true;
         ConvListPane.Visibility = Visibility.Visible;
-        ListColumn.Width = new GridLength(338);
+        ListColumn.Width = new GridLength(ComputeListColumnWidth(ActualWidth));
         ChatView.Visibility = Visibility.Visible;
         ContactsView.Visibility = Visibility.Collapsed;
         CloudView.Visibility = Visibility.Collapsed;
@@ -1064,7 +1181,8 @@ public sealed partial class MainShellView : UserControl
     {
         _searchQuery = SearchInput.Text ?? "";
         ClearSearchBtn.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Collapsed : Visibility.Visible;
-        SyncVisibleConversations(animate: false);
+        if (_searchDebouncer is not null) _searchDebouncer.Debounce();
+        else SyncVisibleConversations(animate: false);
     }
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)

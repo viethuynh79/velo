@@ -55,6 +55,8 @@ public sealed class ConversationActionsState
     public bool Loaded { get; set; }
     public bool HiddenKnown { get; set; }
     public Dictionary<string, ConversationActionFlags> Flags { get; set; } = [];
+    public Dictionary<string, long> PinPriorities { get; set; } = [];
+    public List<string> PinnedOrder { get; set; } = [];
     public Dictionary<string, string> LeftGroups { get; set; } = [];
     public bool HiddenEnabled { get; set; }
     public bool HasHiddenPin { get; set; }
@@ -63,7 +65,38 @@ public sealed class ConversationActionsState
 
     public ConversationActionFlags GetFlags(string id) => Flags.GetValueOrDefault(id, ConversationActionFlags.None);
     public bool IsHidden(string id) => HiddenIds.Contains(id) || GetFlags(id).HasFlag(ConversationActionFlags.Hidden);
-    public bool IsPinned(string id) => GetFlags(id).HasFlag(ConversationActionFlags.Pinned);
+    public bool IsPinned(string id) => GetFlags(id).HasFlag(ConversationActionFlags.Pinned) || PinPriorities.ContainsKey(id);
+
+    /// <summary>Zero-based pin order from Zalo PinDataManager (newest/highest priority first), or <see cref="int.MaxValue"/> if unpinned.</summary>
+    public int GetPinRank(string id)
+    {
+        var idx = PinnedOrder.IndexOf(id);
+        return idx >= 0 ? idx : int.MaxValue;
+    }
+
+    public long GetPinPriority(string id) =>
+        PinPriorities.TryGetValue(id, out var p) ? p : long.MinValue;
+
+    public void SetOptimisticPin(string id, bool pinned)
+    {
+        var current = GetFlags(id);
+        if (pinned)
+        {
+            Flags[id] = current | ConversationActionFlags.Pinned;
+            PinnedOrder.Remove(id);
+            PinnedOrder.Insert(0, id);
+            var maxPrio = PinPriorities.Count > 0 ? PinPriorities.Values.Max() : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            PinPriorities[id] = Math.Max(maxPrio + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        }
+        else
+        {
+            var next = current & ~ConversationActionFlags.Pinned;
+            if (next == ConversationActionFlags.None) Flags.Remove(id);
+            else Flags[id] = next;
+            PinnedOrder.Remove(id);
+            PinPriorities.Remove(id);
+        }
+    }
 
     public void Apply(Dictionary<string, object?> json)
     {
@@ -83,6 +116,23 @@ public sealed class ConversationActionsState
             if (bits != 0) next[id] = (ConversationActionFlags)bits;
         }
         Flags = next;
+
+        var order = (json.GetValueOrDefault("pinnedIds") as List<object?> ?? []).OfType<string>().ToList();
+        var prios = new Dictionary<string, long>();
+        if (json.GetValueOrDefault("pinPriorities") is Dictionary<string, object?> rawPrios)
+        {
+            foreach (var (id, val) in rawPrios)
+                prios[id] = ModelJson.ToLong(val);
+        }
+        // Keep any flag-pinned ids in order list as fallback if pinnedIds wasn't populated
+        foreach (var (id, fl) in next)
+        {
+            if (fl.HasFlag(ConversationActionFlags.Pinned) && !order.Contains(id))
+                order.Add(id);
+        }
+        PinnedOrder = order;
+        PinPriorities = prios;
+
         LeftGroups = (json.GetValueOrDefault("left") as Dictionary<string, object?> ?? [])
             .ToDictionary(kv => kv.Key, kv => kv.Value as string ?? "kick");
         MarkUnreadEnabled = ModelJson.ToBool(json.GetValueOrDefault("markUnread"));

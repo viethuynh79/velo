@@ -289,6 +289,8 @@ public sealed class OfficialClientHost : IRendererChannel, IDisposable
                     if (!string.IsNullOrEmpty(evalId) && _pendingEvals.TryRemove(evalId, out var tcs))
                     {
                         var ok = msg.GetValueOrDefault("ok") is true;
+                        if (!ok && msg.GetValueOrDefault("error") is string err && !string.IsNullOrEmpty(err))
+                            EngineLog.Shared.Write($"host({_hostId}): zeval error: {err}");
                         tcs.TrySetResult(ok ? msg.GetValueOrDefault("value") : null);
                     }
                     break;
